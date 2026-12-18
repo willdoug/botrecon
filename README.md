@@ -1,966 +1,207 @@
-# botrecon
-It's is a simple bot sequential, but powerful, because use man tools concactend and wordlists to enumerate us target...
-
 # BotRecon
 
-**BotRecon** is an automated reconnaissance orchestration script designed to coordinate multiple security and reconnaissance tools into a structured, sequential workflow.
+**BotRecon** is an automated, single-file **Python 3** reconnaissance and exposure-auditing pipeline designed for **authorized security assessments, penetration tests, bug bounty programs, and security research**.
 
-It is designed for **authorized security assessments, penetration tests, bug bounty programs, and security research** where the operator has explicit permission to test the target.
+Built exclusively on the **Python 3 standard library** (zero external Python packages required to launch), BotRecon orchestrates 50+ industry-standard tools into a structured, resumable workflow—from passive asset discovery and CDN-aware port scanning to JavaScript AST analysis, 8-engine secret detection, and consolidated Markdown reporting.
 
-The project focuses on four main principles:
-
-* **Automation**
-* **Sequential execution**
-* **Checkpoint-based recovery**
-* **Evidence preservation**
-
-Instead of manually running dozens of reconnaissance tools, BotRecon organizes them into a repeatable pipeline and stores the results in a predictable directory structure.
+> **Disclaimer:** Use BotRecon **only** against systems you own or have explicit written authorization to assess.
 
 ---
 
-## Features
+## Key Capabilities
 
-### Automated Reconnaissance Pipeline
-
-BotRecon executes reconnaissance stages sequentially, automatically passing useful results from one stage to the next.
-
-The workflow covers:
-
-1. Subdomain enumeration
-2. DNS resolution and enrichment
-3. IP discovery
-4. Port scanning
-5. Service and banner detection
-6. HTTP probing
-7. Technology fingerprinting
-8. URL discovery
-9. Endpoint extraction
-10. Interesting file discovery
-11. Directory and content discovery
-12. Vulnerability and exposure scanning
-13. Consolidated reporting
+- **Zero-Config Preflight Installer & Updater:** Automatically checks, installs, and updates system packages, Go (`>= 1.22`), ProjectDiscovery (`pdtm` + Nuclei templates), Go tools, official prebuilt binaries, `pipx` CLIs, helper repos (in isolated `.venv`s), `Gf-Patterns`, and `trickest/resolvers` before starting (`--install-only`, `--no-update`, `--skip-install`).
+- **Hybrid Parallel + Dependency-Ordered Pipeline:** Independent passive discovery and URL crawling stages execute concurrently (`ThreadPoolExecutor`, `--jobs`), while dependent phases run in strict order (`--no-parallel` supported).
+- **Thread-Safe Atomic Checkpointing & Safe Resume:** Tracks both **stage-level** and **individual tool-level** states (`RUNNING`, `DONE`, `FAILED`) in `14_reports/checkpoint.json` using atomic writes. Press `Ctrl+C` safely anytime and resume where you left off (`--reset-failed`, `--force`, `--status`).
+- **Non-Blocking Executor & Clean Data Separation:** Dedicated reader threads enforce real wall-clock timeouts even if a tool hangs silently, separate `stdout` (data) from `stderr` (logs), and feed files via native `stdin` without brittle shell pipes.
+- **Scope Safety & Incremental Diffs:** Strict FQDN input validation, `--exclude <out_of_scope.txt>` filtering across every stage, and per-run diffs in `14_reports/diffs/<RUN_ID>/` showing newly discovered assets vs. previous scans.
+- **100% Isolated Evidence Per Target:** Every target gets its own `recon_results/<domain>/` folder with 15 structured subdirectories (`00_wordlists` through `14_reports`), preserving raw JSONL/JSON outputs alongside normalized summaries.
 
 ---
 
-# Toolset
-
-BotRecon integrates multiple specialized reconnaissance tools.
-
-## Subdomain Enumeration
-
-The subdomain discovery stage can combine several sources:
-
-* `subfinder`
-* `amass`
-* `chaos-client`
-* `assetfinder`
-* `findomain`
-* `sublist3r`
-
-These sources are combined and normalized to produce a consolidated subdomain list.
-
-Example output:
+## Pipeline Architecture (14 Stages)
 
 ```text
-01_subdomains/
-├── subfinder.txt
-├── amass-passive.txt
-├── chaos.txt
-├── assetfinder.txt
-├── findomain.txt
-├── sublist3r.txt
-└── all-subdomains.txt
-```
-
-Duplicate domains are removed before subsequent stages.
-
----
-
-# DNS Enumeration
-
-DNS reconnaissance can use:
-
-* `dnsx`
-* `dig`
-* `dnsgen`
-* `massdns`
-* `shuffledns`
-* `puredns` when available
-
-The objective is to resolve discovered hosts and identify useful DNS relationships.
-
-Collected information can include:
-
-* IPv4 addresses
-* IPv6 addresses
-* CNAME records
-* DNS responses
-* Resolvable hosts
-* Generated candidate subdomains
-
-The resulting information is stored separately from the original discovery sources.
-
----
-
-# IP Discovery
-
-Resolved addresses are consolidated into:
-
-```text
-03_ips/
-├── ipv4.txt
-└── all-ips.txt
-```
-
-This allows later scanning stages to operate against unique IP addresses rather than repeatedly processing the same address.
-
----
-
-# Port Enumeration
-
-BotRecon can combine:
-
-* `naabu`
-* `nmap`
-* `masscan`
-
-The pipeline uses fast scanners for initial discovery and Nmap for deeper service identification.
-
-Example workflow:
-
-```text
-Subdomains
-    ↓
-Resolved IPs
-    ↓
-Naabu / Masscan
-    ↓
-Open ports
-    ↓
-Nmap service detection
+TARGET (FQDN + --exclude scope filter)
+  │
+  ├─► 01_subdomains      [Parallel] subfinder, amass, assetfinder, findomain, chaos, asnmap/hakrevdns + alterx/puredns
+  ├─► 02_dns             Single-pass dnsx (-json) → resolved-hosts.txt, cname-hosts.txt, ipv4.txt
+  ├─► 03_ips             cdncheck (separates CDN/WAF vs origin IPs) + mapcidr aggregation
+  ├─► 04_ports           naabu (non-CDN IPs only → open-ports.txt)
+  ├─► 05_services        tlsx (SAN/CN subdomain extraction) + targeted nmap -sV -sC on confirmed open ports
+  ├─► 06_http            httpx (-json on resolved hosts + open ports) → live-urls, 200s, priorities + gowitness screenshots
+  ├─► 07_technologies    wafw00f + httpx tech inventory (+ whatweb in --deep)
+  ├─► 08_urls            [Parallel] katana (-j), gau (--subs), waybackurls, gospider (-S), urlfinder, hakrawler, paramspider → uro, unfurl, qsreplace, gf
+  ├─► 09_js              subjs + live JS validation (httpx -mc 200) → controlled download + manifest.tsv → jsluice urls (AST) + xnLinkFinder
+  ├─► 10_secrets         8-engine audit: Gitleaks, detect-secrets, Kingfisher, GitGuardian (ggshield), TruffleHog, SecretFinder, Mantra, jsluice secrets
+  ├─► 11_endpoints       Path & API base extraction, gf classification, parameter consolidation + arjun
+  ├─► 12_files_dirs      Interesting artifacts, live httpx check on .git/.env/swagger/openapi + ffuf (-ac) / dirsearch
+  ├─► 13_vulnerabilities subzy + takeover.py, 2-pass nuclei (exposure/misconfig/panel/takeover/token/cve + -as in --deep), reflection funnel (Gxss/kxss → dalfox)
+  └─► 14_reports         Consolidated REPORT.md + severity breakdown + secrets summary + run diffs
 ```
 
 ---
 
-# Service and Banner Enumeration
+## Integrated Toolset
 
-Service discovery uses tools such as:
-
-* `nmap`
-* `tlsx`
-
-Information collected may include:
-
-* Service versions
-* TLS information
-* Certificates
-* Open services
-* Service banners
-* Common service fingerprints
+| Category | Tools |
+|---|---|
+| **Subdomains & ASN** | `subfinder`, `amass` (v5), `assetfinder`, `findomain`, `chaos`, `asnmap`, `prips`, `hakrevdns`, `alterx`, `puredns`, `massdns` |
+| **DNS, CDN & Network** | `dnsx`, `cdncheck`, `mapcidr`, `naabu`, `tlsx`, `nmap` |
+| **HTTP, Visual & Tech** | `httpx`, `gowitness` (v3/v2), `wafw00f`, `whatweb` |
+| **URLs, Crawling & Params** | `katana`, `gau`, `waybackurls`, `gospider`, `urlfinder`, `hakrawler`, `paramspider`, `uro`, `unfurl`, `qsreplace`, `gf` (+ `Gf-Patterns`), `arjun` |
+| **JavaScript Analysis** | `subjs`, `jsluice` (`urls` AST), `xnLinkFinder` |
+| **Secret Detection (8 Engines)** | `gitleaks`, `detect-secrets`, `kingfisher` (MongoDB), `ggshield` (GitGuardian), `trufflehog`, `SecretFinder`, `mantra`, `jsluice` (`secrets` AST) |
+| **Content & Exposure Checks** | `ffuf` (`-ac`), `dirsearch`, `nuclei`, `subzy`, `takeover.py`, `Gxss`, `kxss`, `dalfox`, `nikto` (`--deep`) |
 
 ---
 
-# HTTP Enumeration
+## Installation
 
-HTTP probing is performed with:
+Designed primarily for Linux security environments (Kali Linux, Ubuntu, Debian, Arch, Fedora) with Python 3.9+.
 
-* `httpx`
+```bash
+git clone https://github.com/willdoug/botrecon.git
+cd botrecon
+chmod +x botrecon.py
 
-The HTTP stage records useful metadata such as:
-
-* HTTP status code
-* Page title
-* Detected technologies
-* Web server
-* Content length
-* Redirect behavior
-
-Example:
-
-```text
-https://example.com [200] [Example] [nginx]
-https://api.example.com [403] [Forbidden] [Cloudflare]
+# Automatically install & update all tools, runtimes, wordlists/resolvers, and isolated venvs
+python3 botrecon.py --install-only
 ```
+
+### Optional API Keys (Environment Variables)
+```bash
+export GITGUARDIAN_API_KEY="your_key"   # Required for ggshield in stage 10_secrets
+export PDCP_API_KEY="your_key"          # Optional for ProjectDiscovery Chaos in stage 01_subdomains
+```
+
+*(Secret scanners `kingfisher` and `trufflehog` run in passive/offline mode `--no-validate` / `--no-verification` by default. Enable live verification explicitly with `--kingfisher-validate` or `--trufflehog-verify` when authorized.)*
 
 ---
 
-# Technology Fingerprinting
+## Usage
 
-Technology identification can use:
+Running `python3 botrecon.py` with no arguments (or `-h`) prints the full help menu, examples, and stage aliases.
 
-* `httpx`
-* `whatweb`
-* `wafw00f`
+```bash
+# Install / update all dependencies and print tool inventory
+python3 botrecon.py --install-only
 
-This helps identify:
+# Full standard parallel recon (runs dependency preflight first)
+python3 botrecon.py example.com
 
-* Web frameworks
-* CMS platforms
-* Web servers
-* JavaScript technologies
-* WAF/CDN presence
-* Application infrastructure
+# Fast recon, installing only missing tools (skip upgrading installed ones)
+python3 botrecon.py example.com --fast --no-update
+
+# Deep recon with out-of-scope exclusions (enables active amass, top-1000 ports, nuclei -as, whatweb, nikto)
+python3 botrecon.py example.com --deep --exclude out_of_scope.txt
+
+# Run a single stage using its full name or short alias
+python3 botrecon.py example.com --only secrets --skip-install
+python3 botrecon.py example.com --only js --skip-install
+
+# Resume from checkpoint and retry previously failed tools
+python3 botrecon.py example.com --reset-failed --skip-install
+
+# Inspect checkpoint progress and metrics without running anything
+python3 botrecon.py example.com --status
+```
+
+### Main CLI Options
+
+| Flag | Description |
+|---|---|
+| `--install-only` | Install/update all tools and dependencies, print inventory, and exit |
+| `--no-update` | Install missing tools only; do not upgrade existing installations |
+| `--skip-install` | Skip dependency preflight completely |
+| `--profile {fast,standard,deep}` | Scan depth (`--fast` and `--deep` shortcuts available) |
+| `--only <stage>` | Run only one stage (e.g., `10_secrets` or alias `secrets`, `js`, `dns`, `nuclei`) |
+| `--start <stage>` | Start from a specific stage through `14_reports` |
+| `--status` | Show checkpoint state and secrets summary without creating directories |
+| `--reset-failed` | Clear `FAILED` / `RUNNING` checkpoint entries before executing |
+| `--force` | Ignore `DONE` checkpoints and re-run selected stages |
+| `--exclude <file>` | Out-of-scope domain/IP exclusion list (one entry per line, `#` comments supported) |
+| `--jobs <N>` | Max concurrent tools in parallel stages (default: `4`) |
+| `--threads <N>` | Internal threads per tool (default: `30`) |
+| `--rate-limit <N>` | Base HTTP/DNS rate limit (default: `50`) |
+| `--nuclei-rl <N>` / `--nuclei-conc <N>` | Nuclei rate limit (default: `20`) and concurrency (default: `15`) |
+| `--no-parallel` | Force strictly sequential execution |
+| `--output-dir <path>` | Custom output directory (default: `recon_results/<target>`) |
+| `--seclists <path>` | Custom SecLists path (auto-detects `/opt/SecLists`, `/usr/share/seclists`, `./tools/SecLists`) |
+| `--max-js-files <N>` / `--max-js-bytes <N>` | Guardrails for local JS downloads (default: `500` files / `5MB` each) |
+
+### Stage Aliases (`--only` / `--start`)
+
+| Stage | Aliases | Stage | Aliases |
+|---|---|---|---|
+| `01_subdomains` | `subdomains`, `subs` | `08_urls` | `urls`, `katana`, `gau`, `uro` |
+| `02_dns` | `dns` | `09_js` | `js`, `jsluice` |
+| `03_ips` | `ips`, `cdn` | `10_secrets` | `secrets`, `gitleaks`, `kingfisher` |
+| `04_ports` | `ports`, `naabu` | `11_endpoints` | `endpoints`, `api`, `params` |
+| `05_services` | `services`, `tls`, `tlsx` | `12_files_dirs` | `files`, `dirs` |
+| `06_http` | `http`, `httpx`, `screenshots` | `13_vulnerabilities` | `vulns`, `nuclei`, `takeover` |
+| `07_technologies` | `tech`, `waf` | `14_reports` | `report`, `final` |
 
 ---
 
-# URL Discovery
+## Output Directory Structure
 
-BotRecon aggregates URLs from multiple sources.
-
-Supported tools include:
-
-* `katana`
-* `urlfinder`
-* `waybackurls`
-* `gau`
-* `hakrawler`
-* `gospider`
-
-This creates a broader URL dataset than relying on a single crawler.
-
-The final collection is normalized and deduplicated:
-
-```text
-08_urls/
-├── katana.txt
-├── urlfinder.txt
-├── waybackurls.txt
-├── gau.txt
-├── hakrawler.txt
-├── gospider.txt
-└── all-urls.txt
-```
-
----
-
-# Endpoint Extraction
-
-Discovered URLs are processed to identify application endpoints.
-
-BotRecon extracts:
-
-* Paths
-* API candidates
-* GraphQL endpoints
-* Swagger endpoints
-* OpenAPI endpoints
-* JSON resources
-* XML resources
-* YAML resources
-
-Example:
-
-```text
-09_endpoints/
-├── endpoints.txt
-└── api-candidates.txt
-```
-
----
-
-# Interesting File Discovery
-
-BotRecon identifies potentially interesting files discovered during URL enumeration.
-
-Examples include:
-
-```text
-.js
-.json
-.xml
-.yaml
-.yml
-.txt
-.csv
-.pdf
-.zip
-.bak
-.old
-.conf
-.config
-.env
-.map
-.sql
-```
-
-This stage is intended to prioritize potentially valuable application artifacts for authorized security testing.
-
----
-
-# `.git` and `.env` Detection
-
-BotRecon explicitly treats sensitive configuration and repository artifacts as high-value discovery targets.
-
-Examples include:
-
-```text
-/.git/
-/.git/HEAD
-/.git/config
-/.git/index
-/.env
-/.env.local
-/.env.production
-/.env.development
-/.env.example
-```
-
-The goal is to identify whether these resources are publicly exposed.
-
-The script should distinguish between:
-
-* Confirmed accessible resources
-* HTTP redirects
-* `401 Unauthorized`
-* `403 Forbidden`
-* `404 Not Found`
-* Other responses
-
-This prevents a simple wordlist hit from automatically being interpreted as an exposed secret.
-
-> **Important:** BotRecon should only test these paths against systems where the operator has explicit authorization.
-
----
-
-# Directory Enumeration
-
-BotRecon can use several content discovery tools:
-
-* `ffuf`
-* `feroxbuster`
-* `gobuster`
-* `dirsearch`
-
-Multiple wordlists can be combined to improve coverage.
-
-However, the original wordlist files are **not copied into each target directory**.
-
-Instead, BotRecon maintains references to the original wordlists.
-
-Example:
-
-```text
-00_wordlists/
-├── dns-sources.txt
-├── web-sources.txt
-└── files-sources.txt
-```
-
-These files contain paths such as:
-
-```text
-/opt/SecLists/Discovery/DNS/subdomains-top1million-5000.txt
-/opt/SecLists/Discovery/DNS/subdomains-top1million-20000.txt
-/opt/SecLists/Discovery/Web-Content/raft-medium-directories.txt
-/usr/share/wordlists/dirb/common.txt
-```
-
-This avoids unnecessarily duplicating hundreds of megabytes of wordlists for every target.
-
----
-
-# Wordlist Strategy
-
-BotRecon uses a layered wordlist strategy instead of relying on a single dictionary.
-
-## DNS Wordlists
-
-Example sources:
-
-```text
-subdomains-top1million-5000.txt
-subdomains-top1million-20000.txt
-bitquark-subdomains-top100000.txt
-namelist.txt
-fierce-hostlist.txt
-```
-
-These provide different datasets and ranking strategies.
-
----
-
-## Web Directory Wordlists
-
-Example sources:
-
-```text
-DirBuster medium
-RAFT medium directories
-Trickest robots disallowed
-DIRB common
-```
-
-These can be combined and deduplicated before being supplied to discovery tools.
-
----
-
-## File Wordlists
-
-Example sources:
-
-```text
-raft-medium-files.txt
-raft-medium-words.txt
-```
-
-These are useful for discovering application files and resources that may not appear through crawling.
-
----
-
-# Checkpoint and Resume System
-
-One of the most important BotRecon features is the checkpoint system.
-
-Every major stage maintains its own execution state.
-
-Example:
-
-```text
-13_reports/
-└── checkpoint.json
-```
-
-A stage can have states such as:
-
-```text
-PENDING
-RUNNING
-COMPLETED
-FAILED
-```
-
-The objective is to allow BotRecon to recover after:
-
-* Power failure
-* VM shutdown
-* System crash
-* Terminal interruption
-* Network failure
-* Tool timeout
-* Individual tool failure
-
-When BotRecon is started again, it reads the checkpoint and determines where execution should continue.
-
-Example:
-
-```text
-01_subdomains       COMPLETED
-02_dns              COMPLETED
-03_ips               COMPLETED
-04_ports             RUNNING
-05_services         PENDING
-06_http             PENDING
-```
-
-After restarting:
-
-```text
-[SKIP] 01_subdomains already completed
-[SKIP] 02_dns already completed
-[SKIP] 03_ips already completed
-[RESUME] 04_ports
-```
-
-The pipeline then continues sequentially.
-
----
-
-# Sequential Execution
-
-BotRecon intentionally executes stages in dependency order.
-
-The general flow is:
-
-```text
-                    ┌───────────────┐
-                    │    TARGET     │
-                    └───────┬───────┘
-                            │
-                            ▼
-                 ┌────────────────────┐
-                 │ Subdomain Discovery│
-                 └─────────┬──────────┘
-                           │
-                           ▼
-                    ┌────────────┐
-                    │ DNS / IPs  │
-                    └─────┬──────┘
-                          │
-                          ▼
-                    ┌────────────┐
-                    │   Ports    │
-                    └─────┬──────┘
-                          │
-                          ▼
-                  ┌────────────────┐
-                  │ Services/TLS   │
-                  └───────┬────────┘
-                          │
-                          ▼
-                    ┌────────────┐
-                    │    HTTP    │
-                    └─────┬──────┘
-                          │
-                          ▼
-                  ┌─────────────────┐
-                  │ Technologies    │
-                  └───────┬─────────┘
-                          │
-                          ▼
-                    ┌────────────┐
-                    │ URL Sources │
-                    └─────┬──────┘
-                          │
-                          ▼
-                  ┌─────────────────┐
-                  │   Endpoints     │
-                  └───────┬─────────┘
-                          │
-                          ▼
-              ┌─────────────────────────┐
-              │ Files / Directories     │
-              └────────────┬────────────┘
-                           │
-                           ▼
-                ┌─────────────────────┐
-                │ Vulnerability Scan  │
-                └──────────┬──────────┘
-                           │
-                           ▼
-                  ┌────────────────┐
-                  │ Final Report   │
-                  └────────────────┘
-```
-
----
-
-# Failure Handling
-
-BotRecon is designed so that one failed tool does not necessarily terminate the entire reconnaissance process.
-
-For example:
-
-```text
-subfinder       OK
-amass           OK
-chaos           FAILED
-assetfinder     OK
-```
-
-The pipeline can continue using the successful results.
-
-Failures are recorded in the command log and checkpoint information.
-
-This makes the system more resilient when dealing with unstable network conditions or tools that timeout.
-
----
-
-# Tool Identification
-
-BotRecon prints the active tool before execution.
-
-Example:
-
-```text
-[2026-09-01 04:30:21] [TOOL] subfinder
-[2026-09-01 04:30:21] RUN: subfinder -d example.com -silent
-
-[2026-09-01 04:31:04] [TOOL] amass
-[2026-09-01 04:31:04] RUN: amass enum -passive -d example.com
-```
-
-This makes long-running reconnaissance jobs easier to monitor.
-
----
-
-# Output Structure
-
-Each target receives its own result directory.
-
-Example:
+Wordlists are referenced in place (`00_wordlists/`) and **never duplicated** per target.
 
 ```text
 recon_results/
 └── example.com/
-    │
-    ├── 00_wordlists/
-    │   ├── dns-sources.txt
-    │   ├── web-sources.txt
-    │   └── files-sources.txt
-    │
-    ├── 01_subdomains/
-    │
-    ├── 02_dns/
-    │
-    ├── 03_ips/
-    │
-    ├── 04_ports/
-    │
-    ├── 05_services/
-    │
-    ├── 06_http/
-    │
-    ├── 07_technologies/
-    │
-    ├── 08_urls/
-    │
-    ├── 09_endpoints/
-    │
-    ├── 10_files/
-    │
-    ├── 11_directories/
-    │
-    ├── 12_vulnerabilities/
-    │
-    └── 13_reports/
+    ├── 00_wordlists/       # dns-sources.txt, api-sources.txt, web-sources.txt, files-sources.txt
+    ├── 01_subdomains/      # subfinder.jsonl, amass.txt, assetfinder.txt, findomain.txt, asnmap.txt, all-subdomains.txt
+    ├── 02_dns/             # dnsx.jsonl, dnsx-<type>.txt, resolved-hosts.txt, cname-hosts.txt
+    ├── 03_ips/             # ipv4.txt, cdncheck.jsonl, cdn-ips.tsv, non-cdn-ips.txt, cidrs.txt
+    ├── 04_ports/           # naabu.jsonl, open-ports.txt, open-hosts.txt
+    ├── 05_services/        # tlsx.jsonl, tlsx-domains.txt, nmap-services.txt, nmap-services.xml
+    ├── 06_http/            # httpx.jsonl, live-urls.txt, live-200.txt, urgent-priorities.txt, screenshots/
+    ├── 07_technologies/    # httpx-technologies.txt, wafw00f.json, whatweb/
+    ├── 08_urls/            # katana.jsonl, gau.txt, waybackurls.txt, gospider/, urlfinder.txt, all-urls-unique.txt, params-urls.txt
+    ├── 09_js/              # js-urls-live.txt, files/ (+ manifest.tsv), jsluice-urls.jsonl, xnlinkfinder-*.txt
+    ├── 10_secrets/         # gitleaks.json, detect-secrets.json, kingfisher.jsonl, ggshield.json, trufflehog.jsonl, secretfinder.txt, mantra.txt, jsluice-secrets.jsonl, SECRETS_SUMMARY.md
+    ├── 11_endpoints/       # endpoints.txt, api-candidates.txt, api-bases.txt, param-names.txt, arjun.json, gf/
+    ├── 12_files_dirs/      # interesting-files.txt, sensitive-live.txt (.git/.env 200/403), ffuf/
+    ├── 13_vulnerabilities/ # subzy.txt, takeover.txt, nuclei.jsonl, nuclei-findings.tsv, gxss.txt, kxss.txt, dalfox.txt
+    └── 14_reports/
         ├── REPORT.md
+        ├── checkpoint.json
         ├── commands.log
-        └── checkpoint.json
+        ├── recon.log
+        ├── install.log
+        └── diffs/<RUN_ID>/
 ```
 
 ---
 
-# Evidence Preservation
+## Roadmap
 
-BotRecon stores raw tool output whenever possible.
+### Completed
+- [x] Tool-level and stage-level atomic JSON checkpoints (`checkpoint.json`)
+- [x] Controlled parallel execution of independent discovery & crawling tools
+- [x] Non-blocking subprocess execution with real timeouts and clean stdout/stderr separation
+- [x] Automated dependency installer & updater (`--install-only` / `--no-update`)
+- [x] CDN/WAF IP separation (`cdncheck`) before port scanning
+- [x] Live `.git` / `.env` / API spec verification (`httpx`)
+- [x] JavaScript bundle collection (`manifest.tsv`), AST endpoint extraction (`jsluice`), and `xnLinkFinder`
+- [x] 8-engine secret exposure audit (`Gitleaks`, `detect-secrets`, `Kingfisher`, `ggshield`, `TruffleHog`, `SecretFinder`, `Mantra`, `jsluice secrets`)
+- [x] Screenshot capture (`gowitness`) and priority target classification
+- [x] Out-of-scope exclusion filtering (`--exclude`) and per-run incremental diffs
 
-This is important because the final report should not be the only source of information.
-
-Raw evidence can be reviewed later to:
-
-* Validate findings
-* Compare scans
-* Re-run individual tools
-* Investigate false positives
-* Build security reports
-* Perform manual verification
-
----
-
-# Reporting
-
-At the end of the pipeline, BotRecon generates a consolidated Markdown report.
-
-Example:
-
-```text
-13_reports/REPORT.md
-```
-
-The report contains information such as:
-
-```text
-Target
-Start time
-End time
-Tool availability
-Subdomain count
-IP count
-URL count
-Endpoint count
-API candidates
-Interesting files
-Directory discovery results
-Vulnerability scan results
-Evidence locations
-```
+### Planned
+- [ ] HTML and SARIF report export
+- [ ] SQLite asset & finding database across multi-target engagements
+- [ ] Asset relationship graph generation
+- [ ] Webhook / Telegram / Discord alerts for critical findings and new diffs
 
 ---
 
-# Tool Availability
+## Security & Authorization
 
-BotRecon checks whether expected tools are installed before attempting to use them.
+BotRecon is intended strictly for legitimate security assessments, bug bounty programs within published scope, laboratory environments, and authorized penetration tests. High-volume scanning can trigger WAFs, IDS/IPS, and rate limiting—always adjust `--profile`, `--rate-limit`, `--jobs`, and `--exclude` to match your Rules of Engagement.
 
-Typical tools include:
+## License
 
-```text
-subfinder
-amass
-chaos-client
-dnsx
-dnsgen
-shuffledns
-massdns
-puredns
-httpx
-naabu
-nmap
-masscan
-tlsx
-katana
-urlfinder
-waybackurls
-gau
-hakrawler
-gospider
-ffuf
-feroxbuster
-gobuster
-dirsearch
-whatweb
-wafw00f
-nikto
-nuclei
-dalfox
-uncover
-assetfinder
-findomain
-sublist3r
-jq
-anew
-```
-
-Missing tools should be reported rather than silently ignored.
-
----
-
-# Installation
-
-BotRecon is intended for Linux security environments such as Kali Linux.
-
-Install the required tools using the package manager or their official installation methods.
-
-For example:
-
-```bash
-sudo apt update
-sudo apt install -y \
-    nmap \
-    masscan \
-    ffuf \
-    feroxbuster \
-    gobuster \
-    dirsearch \
-    whatweb \
-    wafw00f \
-    nikto \
-    dnsgen \
-    gospider \
-    hakrawler \
-    assetfinder \
-    sublist3r \
-    findomain
-```
-
-ProjectDiscovery tools can be installed through their official distribution mechanisms.
-
-Make sure the Go binary directory is available in `PATH` when Go-installed tools are used.
-
-Example:
-
-```bash
-export PATH="$HOME/go/bin:$PATH"
-```
-
----
-
-# Usage
-
-Make the script executable:
-
-```bash
-chmod +x reconbot2026.py
-```
-
-Run:
-
-```bash
-./reconbot2026.py
-```
-
-The target should be configured in the script or supplied through the project's configuration mechanism.
-
-Example:
-
-```python
-TARGET = "example.com"
-```
-
-Then execute:
-
-```bash
-./reconbot2026.py
-```
-
----
-
-# Resuming an Interrupted Scan
-
-Simply start the script again:
-
-```bash
-./reconbot2026.py
-```
-
-BotRecon checks the existing checkpoint.
-
-Completed stages are skipped:
-
-```text
-[SKIP] 01_subdomains already completed
-[SKIP] 02_dns already completed
-[SKIP] 03_ips already completed
-```
-
-The next incomplete stage is resumed automatically:
-
-```text
-[RESUME] 04_ports
-```
-
-This prevents unnecessarily repeating expensive reconnaissance stages.
-
----
-
-# Wordlists
-
-BotRecon does not require copying large SecLists datasets into every target directory.
-
-Instead, it references the existing system wordlists.
-
-Example:
-
-```text
-/opt/SecLists/Discovery/DNS/
-```
-
-and:
-
-```text
-/opt/SecLists/Discovery/Web-Content/
-```
-
-The target-specific directory contains only the source references:
-
-```text
-00_wordlists/
-```
-
-This dramatically reduces disk consumption when scanning multiple targets.
-
----
-
-# Performance
-
-Some reconnaissance operations can be expensive.
-
-Examples:
-
-* Large DNS brute-force
-* Full port scanning
-* Directory enumeration
-* Large-scale crawling
-* Nuclei scanning
-* Nikto scanning
-
-BotRecon therefore uses individual timeouts and stage checkpoints.
-
-A long-running operation can be interrupted without necessarily losing all previous reconnaissance data.
-
----
-
-# Security Considerations
-
-BotRecon is a reconnaissance automation framework.
-
-It should only be used against:
-
-* Systems you own
-* Systems where you have explicit authorization
-* Bug bounty targets within their published scope
-* Laboratory environments
-* CTF environments
-* Authorized penetration tests
-
-Do not use BotRecon against third-party infrastructure without permission.
-
-High-volume scanning can generate significant traffic and may trigger:
-
-* WAFs
-* IDS/IPS
-* Rate limiting
-* Security alerts
-* Account or IP blocking
-
-Operators should adjust concurrency and scanning depth according to the authorization and rules of engagement.
-
----
-
-# Project Philosophy
-
-BotRecon is not intended to replace the individual security tools it orchestrates.
-
-Instead, it provides an automation layer that connects them.
-
-The core philosophy is:
-
-```text
-Discover
-   ↓
-Normalize
-   ↓
-Enrich
-   ↓
-Validate
-   ↓
-Expand
-   ↓
-Analyze
-   ↓
-Preserve
-   ↓
-Report
-```
-
-Each stage should produce useful data for the next stage.
-
----
-
-# Roadmap
-
-Potential future improvements include:
-
-* Better incremental checkpoints at individual tool level
-* Automatic retry policies
-* Parallel execution of independent tools
-* Resume of interrupted individual scans
-* More intelligent result correlation
-* Automatic HTTP response classification
-* Better `.git` exposure verification
-* Better `.env` exposure verification
-* JavaScript endpoint extraction
-* Secret-pattern detection in authorized targets
-* Automatic API specification discovery
-* Screenshot collection
-* Asset relationship graphs
-* Historical comparison between scans
-* HTML reporting
-* JSON export
-* SQLite result database
-* Local LLM-assisted result enrichment
-* T3MP3ST integration
-* Automatic prioritization of high-value findings
-
----
-
-# License
-
-Add the project's chosen license here.
-
-For example:
-
-```text
 MIT License
-```
-
-Make sure the license is compatible with all code and third-party components included in the project.
-
----
-
-# Disclaimer
-
-BotRecon is provided for legitimate security testing, research, and educational purposes.
-
-The author is not responsible for unauthorized use, damage, service disruption, or legal consequences resulting from the use of this software.
-
-Always obtain appropriate authorization before scanning systems you do not own.
