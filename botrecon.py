@@ -18,6 +18,7 @@ import argparse
 import concurrent.futures
 import email.utils
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -266,6 +267,285 @@ def extract_base_url(url: str) -> Optional[str]:
     return None
 
 
+# ============================================================
+# CDN / WAF / REVERSE-PROXY GUARD (OFFLINE CIDR + CNAME + CDNCHECK)
+# ============================================================
+
+_RAW_PROXY_CIDRS: tuple[tuple[str, str], ...] = (
+    # Cloudflare (official IPv4 + IPv6)
+    ("cloudflare", "103.21.244.0/22"),
+    ("cloudflare", "103.22.200.0/22"),
+    ("cloudflare", "103.31.4.0/22"),
+    ("cloudflare", "104.16.0.0/13"),
+    ("cloudflare", "104.24.0.0/14"),
+    ("cloudflare", "108.162.192.0/18"),
+    ("cloudflare", "131.0.72.0/22"),
+    ("cloudflare", "141.101.64.0/18"),
+    ("cloudflare", "162.158.0.0/15"),
+    ("cloudflare", "172.64.0.0/13"),
+    ("cloudflare", "173.245.48.0/20"),
+    ("cloudflare", "188.114.96.0/20"),
+    ("cloudflare", "190.93.240.0/20"),
+    ("cloudflare", "197.234.240.0/22"),
+    ("cloudflare", "198.41.128.0/17"),
+    ("cloudflare", "2400:cb00::/32"),
+    ("cloudflare", "2606:4700::/32"),
+    ("cloudflare", "2803:f800::/32"),
+    ("cloudflare", "2405:b500::/32"),
+    ("cloudflare", "2405:8100::/32"),
+    ("cloudflare", "2a06:98c0::/29"),
+    ("cloudflare", "2c0f:f248::/32"),
+    # Fastly
+    ("fastly", "23.235.32.0/20"),
+    ("fastly", "43.249.72.0/22"),
+    ("fastly", "103.244.50.0/24"),
+    ("fastly", "103.245.222.0/23"),
+    ("fastly", "103.245.224.0/24"),
+    ("fastly", "104.156.80.0/20"),
+    ("fastly", "140.248.64.0/18"),
+    ("fastly", "140.248.128.0/17"),
+    ("fastly", "146.75.0.0/17"),
+    ("fastly", "151.101.0.0/16"),
+    ("fastly", "157.52.64.0/18"),
+    ("fastly", "167.82.0.0/17"),
+    ("fastly", "167.82.128.0/20"),
+    ("fastly", "167.82.160.0/20"),
+    ("fastly", "167.82.224.0/20"),
+    ("fastly", "172.111.64.0/18"),
+    ("fastly", "185.31.16.0/22"),
+    ("fastly", "199.27.72.0/21"),
+    ("fastly", "199.232.0.0/16"),
+    # Imperva / Incapsula
+    ("imperva", "199.83.128.0/21"),
+    ("imperva", "198.143.32.0/19"),
+    ("imperva", "149.126.72.0/21"),
+    ("imperva", "103.28.248.0/22"),
+    ("imperva", "45.64.64.0/22"),
+    ("imperva", "185.11.124.0/22"),
+    ("imperva", "192.230.64.0/18"),
+    ("imperva", "107.154.0.0/16"),
+    ("imperva", "45.60.0.0/16"),
+    ("imperva", "45.223.0.0/16"),
+    ("imperva", "131.125.128.0/17"),
+    # Sucuri WAF (AS30148)
+    ("sucuri", "192.88.134.0/23"),
+    ("sucuri", "185.93.228.0/22"),
+    ("sucuri", "66.248.200.0/22"),
+    ("sucuri", "208.109.0.0/22"),
+    ("sucuri", "192.124.249.0/24"),
+    # DDoS-Guard
+    ("ddos-guard", "186.2.160.0/24"),
+    ("ddos-guard", "186.2.164.0/24"),
+    ("ddos-guard", "186.2.167.0/24"),
+    ("ddos-guard", "186.2.168.0/24"),
+    ("ddos-guard", "190.115.26.0/24"),
+    ("ddos-guard", "190.115.29.0/24"),
+    ("ddos-guard", "190.115.30.0/24"),
+    ("ddos-guard", "190.115.31.0/24"),
+    ("ddos-guard", "45.10.240.0/22"),
+    ("ddos-guard", "45.10.244.0/22"),
+    # ArvanCloud
+    ("arvancloud", "185.143.232.0/22"),
+    ("arvancloud", "92.114.16.80/28"),
+    ("arvancloud", "2.146.0.0/28"),
+    ("arvancloud", "46.224.2.32/29"),
+    ("arvancloud", "188.229.116.16/29"),
+    ("arvancloud", "164.138.128.28/30"),
+    ("arvancloud", "94.182.182.28/30"),
+    ("arvancloud", "185.17.115.176/30"),
+    ("arvancloud", "5.213.255.36/30"),
+    ("arvancloud", "185.228.238.0/28"),
+    ("arvancloud", "94.182.153.24/29"),
+    ("arvancloud", "94.101.182.0/27"),
+    ("arvancloud", "158.255.77.238/31"),
+    ("arvancloud", "81.12.28.16/29"),
+    ("arvancloud", "176.65.192.202/31"),
+    ("arvancloud", "2.144.3.128/28"),
+    ("arvancloud", "89.45.48.64/28"),
+    ("arvancloud", "37.32.16.0/27"),
+    ("arvancloud", "37.32.17.0/27"),
+    ("arvancloud", "37.32.18.0/27"),
+    ("arvancloud", "37.32.19.0/27"),
+    ("arvancloud", "185.215.232.0/22"),
+    # Azion Edge
+    ("azion", "179.191.160.0/20"),
+    ("azion", "179.191.176.0/21"),
+    # Vercel / Netlify anycast edge
+    ("vercel", "76.76.21.0/24"),
+    ("netlify", "75.2.60.5/32"),
+    ("netlify", "99.83.190.102/32"),
+)
+
+KNOWN_PROXY_NETWORKS = tuple(
+    (prov, ipaddress.ip_network(cidr, strict=False))
+    for prov, cidr in _RAW_PROXY_CIDRS
+)
+
+KNOWN_PROXY_CNAME_SUFFIXES: dict[str, str] = {
+    "cloudflare.net": "cloudflare",
+    "cdn.cloudflare.net": "cloudflare",
+    "cloudflare.com": "cloudflare",
+    "cloudfront.net": "cloudfront",
+    "akamai.net": "akamai",
+    "akamaiedge.net": "akamai",
+    "akamaitechnologies.com": "akamai",
+    "edgesuite.net": "akamai",
+    "edgekey.net": "akamai",
+    "akamaihd.net": "akamai",
+    "prolexic.com": "akamai",
+    "fastly.net": "fastly",
+    "fastlylb.net": "fastly",
+    "incapdns.net": "imperva",
+    "impervadns.net": "imperva",
+    "sucuri.net": "sucuri",
+    "azureedge.net": "azure-cdn",
+    "azurefd.net": "azure-cdn",
+    "t-msedge.net": "azure-cdn",
+    "s-msedge.net": "azure-cdn",
+    "a-msedge.net": "azure-cdn",
+    "stackpathdns.com": "stackpath",
+    "stackpathcdn.com": "stackpath",
+    "hwcdn.net": "stackpath",
+    "b-cdn.net": "bunnycdn",
+    "bunnycdn.com": "bunnycdn",
+    "cdn77.org": "cdn77",
+    "cdn77.net": "cdn77",
+    "edgecastcdn.net": "edgio-edgecast",
+    "systemcdn.net": "edgio-edgecast",
+    "transactcdn.net": "edgio-edgecast",
+    "edgio.net": "edgio-edgecast",
+    "llnwd.net": "edgio-edgecast",
+    "kxcdn.com": "keycdn",
+    "cachefly.net": "cachefly",
+    "ddos-guard.net": "ddos-guard",
+    "arvancloud.ir": "arvancloud",
+    "arvancloud.com": "arvancloud",
+    "azioncdn.net": "azion",
+    "azioncdn.com": "azion",
+    "map.azionedge.net": "azion",
+    "gcdn.co": "gcore",
+    "gcorelabs.com": "gcore",
+    "vercel-dns.com": "vercel",
+    "vercel.app": "vercel",
+    "netlify.app": "netlify",
+    "netlifyglobalcdn.com": "netlify",
+    "cdngslb.com": "cdn-proxy",
+    "qtlcdn.com": "cdn-proxy",
+    "wswebpic.com": "cdn-proxy",
+    "lxdns.com": "cdn-proxy",
+    "alikunlun.com": "cdn-proxy",
+    "kunlungr.com": "cdn-proxy",
+    "radwarecloud.net": "waf-proxy",
+    "fireblade.com": "waf-proxy",
+    "yottaa.net": "waf-proxy",
+    "section.io": "waf-proxy",
+    "footprint.net": "waf-proxy",
+    "worldssl.net": "waf-proxy",
+    "herokudns.com": "managed-proxy",
+    "pantheonsite.io": "managed-proxy",
+    "wpenginepowered.com": "managed-proxy",
+    "myshopify.com": "managed-proxy",
+    "shops.myshopify.com": "managed-proxy",
+    "squarespace.com": "managed-proxy",
+    "webflow.io": "managed-proxy",
+    "wixdns.net": "managed-proxy",
+    "ghost.io": "managed-proxy",
+}
+
+KNOWN_PROXY_PROVIDER_KEYWORDS: tuple[str, ...] = (
+    "cloudflare", "cloudfront", "akamai", "fastly", "incapsula", "imperva",
+    "sucuri", "azureedge", "frontdoor", "azure-cdn", "stackpath", "bunny",
+    "cdn77", "edgecast", "edgio", "limelight", "keycdn", "cachefly",
+    "ddos-guard", "arvancloud", "azion", "gcore", "vercel", "netlify",
+    "qrator", "stormwall", "prolexic", "radware", "wangsu", "chinacache",
+    "reblaze", "wallarm", "f5-xc",
+)
+
+
+def _extract_host_or_ip(value: str) -> str:
+    s = strip_ansi(str(value)).strip()
+    if not s:
+        return ""
+    s = re.sub(r"^https?://", "", s, flags=re.I)
+    s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if s.startswith("["):
+        return s[1:].split("]", 1)[0].strip()
+    if s.count(":") == 1:
+        return s.split(":", 1)[0].strip()
+    return s.strip()
+
+
+def is_raw_ip(value: str) -> bool:
+    addr = _extract_host_or_ip(value)
+    if not addr:
+        return False
+    try:
+        ipaddress.ip_address(addr)
+        return True
+    except ValueError:
+        return False
+
+
+def detect_proxy_ip(value: str) -> Optional[str]:
+    addr = _extract_host_or_ip(value)
+    if not addr:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(addr)
+    except ValueError:
+        return None
+    for prov, net in KNOWN_PROXY_NETWORKS:
+        if ip_obj.version == net.version and ip_obj in net:
+            return prov
+    return None
+
+
+def detect_proxy_cname(cname: str) -> Optional[str]:
+    c = strip_ansi(str(cname)).strip().lower().rstrip(".")
+    if not c:
+        return None
+    for suffix, prov in KNOWN_PROXY_CNAME_SUFFIXES.items():
+        if c == suffix or c.endswith("." + suffix):
+            return prov
+    return None
+
+
+def is_proxy_provider_name(name: str) -> bool:
+    low = strip_ansi(str(name)).strip().lower()
+    if not low:
+        return False
+    return any(kw in low for kw in KNOWN_PROXY_PROVIDER_KEYWORDS)
+
+
+def load_cdn_ip_set(cfg: "ReconConfig") -> set[str]:
+    path = cfg.dirs["03_ips"] / "cdn-ips.tsv"
+    result: set[str] = set()
+    for line in read_lines(path):
+        ip = line.split("\t", 1)[0].strip().lower()
+        if ip:
+            result.add(ip)
+    return result
+
+
+def load_cdn_host_set(cfg: "ReconConfig") -> set[str]:
+    path = cfg.dirs["03_ips"] / "cdn-hosts.tsv"
+    result: set[str] = set()
+    for line in read_lines(path):
+        host = line.split("\t", 1)[0].strip().lower()
+        if host:
+            result.add(host)
+    return result
+
+
+def is_blocked_proxy_target(target_str: str, cdn_ips: set[str], cdn_hosts: set[str]) -> bool:
+    addr = _extract_host_or_ip(target_str).lower()
+    if not addr:
+        return False
+    if addr in cdn_ips or addr in cdn_hosts:
+        return True
+    return detect_proxy_ip(addr) is not None
+
+
 @dataclass
 class ReconConfig:
     target: str
@@ -293,6 +573,8 @@ class ReconConfig:
     max_js_bytes: int = 5_242_880
     kingfisher_validate: bool = False
     trufflehog_verify: bool = False
+    skip_cdn_services: bool = True
+    skip_cdn_http: bool = False
     run_id: str = field(default_factory=lambda: datetime.now().strftime("%Y%m%d_%H%M%S"))
     excludes: list[str] = field(default_factory=list)
     dirs: dict[str, Path] = field(default_factory=dict)
@@ -582,12 +864,17 @@ def run_cmd(
         timed_out = False
         interrupted = False
 
-        watch_file: Optional[Path] = output_file
-        if watch_file is None:
+        watch_file: Optional[Path] = None
+        if output_file is None:
             for idx, tok in enumerate(cmd[:-1]):
-                if str(tok) in ("-o", "--output", "--report-path", "-oN", "-w"):
+                if str(tok) in ("-o", "--output", "--report-path", "-oN", "-oJ"):
                     watch_file = Path(str(cmd[idx + 1]))
                     break
+            if watch_file is None and Path(executable).name == "puredns":
+                for idx, tok in enumerate(cmd[:-1]):
+                    if str(tok) == "-w":
+                        watch_file = Path(str(cmd[idx + 1]))
+                        break
 
         while not (stdout_done and stderr_done):
             if STOP_EVENT.is_set():
@@ -684,9 +971,11 @@ def run_cmd(
         if rc == 0 or accept_nonzero:
             ckpt.mark_tool(stage, tool, "DONE", output=output_file)
             count_info = ""
-            if watch_file is not None and watch_file.is_file():
+            if output_file is not None:
+                count_info = f" | {len(stdout_lines)} linhas"
+            elif watch_file is not None and watch_file.is_file():
                 try:
-                    count_info = f" | {watch_file.read_bytes().count(b'\n')} linhas"
+                    count_info = f" | {len(watch_file.read_bytes().splitlines())} linhas"
                 except OSError:
                     pass
             elif stdout_lines:
@@ -1917,11 +2206,39 @@ def stage_03_ips(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> N
     if not cfg.force and ckpt.is_stage_done(stage):
         logger.log(f"[SKIP] {stage} ja concluida")
         return
-    logger.banner("03 — IP CONSOLIDATION & CDN FILTERING")
+    logger.banner("03 — IP CONSOLIDATION & CDN/PROXY FILTERING")
     out_dir = cfg.dirs[stage]
     ipv4_file = out_dir / "ipv4.txt"
     ips = cfg.filter_excluded(read_lines(ipv4_file))
-    if not ips:
+    dns_jsonl = cfg.dirs["02_dns"] / "dnsx.jsonl"
+
+    host_to_ips: dict[str, set[str]] = {}
+    host_to_cnames: dict[str, set[str]] = {}
+    ip_to_hosts: dict[str, set[str]] = {}
+    if dns_jsonl.exists():
+        for line in read_lines(dns_jsonl):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            host = normalize_host(str(rec.get("host", "")))
+            if not host or not cfg.valid_target_host(host) or cfg.is_excluded(host):
+                continue
+            for v in rec.get("a") or []:
+                for ip in IPV4_RE.findall(str(v)):
+                    if not cfg.is_excluded(ip):
+                        host_to_ips.setdefault(host, set()).add(ip)
+                        ip_to_hosts.setdefault(ip, set()).add(host)
+            for v in rec.get("aaaa") or []:
+                addr = str(v).strip().lower()
+                if addr and is_raw_ip(addr) and not cfg.is_excluded(addr):
+                    host_to_ips.setdefault(host, set()).add(addr)
+            for v in rec.get("cname") or []:
+                c = str(v).strip().lower().rstrip(".")
+                if c:
+                    host_to_cnames.setdefault(host, set()).add(c)
+
+    if not ips and not host_to_ips and not host_to_cnames:
         logger.log("[03_ips] Nenhum IP disponivel.")
         ckpt.mark_stage(stage, "DONE")
         return
@@ -1930,14 +2247,20 @@ def stage_03_ips(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> N
     non_cdn_file = out_dir / "non-cdn-ips.txt"
     cdn_jsonl = out_dir / "cdncheck.jsonl"
 
-    if command_exists("cdncheck"):
+    # Camada 1: CIDRs oficiais embutidos (Cloudflare, Fastly, Imperva, Sucuri, DDoS-Guard, Azion, etc.)
+    cdn_ip_map: dict[str, str] = {}
+    for ip in ips:
+        prov = detect_proxy_ip(ip)
+        if prov:
+            cdn_ip_map[ip] = prov
+
+    # Camada 2: ProjectDiscovery cdncheck (Akamai, CloudFront, Azure Front Door, etc.)
+    if ips and command_exists("cdncheck"):
         run_cmd(
             cfg, ckpt, logger, stage, "cdncheck",
             ["cdncheck", "-i", str(ipv4_file), "-j", "-nc", "-o", str(cdn_jsonl)],
             timeout=1200,
         )
-        non_cdn: set[str] = set()
-        cdn_rows: list[str] = []
         if cdn_jsonl.exists():
             for line in read_lines(cdn_jsonl):
                 try:
@@ -1947,15 +2270,71 @@ def stage_03_ips(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> N
                 ip = str(rec.get("input") or rec.get("ip") or "").strip()
                 if not ip:
                     continue
-                if rec.get("cdn") or rec.get("waf"):
-                    provider = rec.get("cdn_name") or rec.get("waf_name") or "cdn"
-                    cdn_rows.append(f"{ip}\t{provider}")
-                else:
-                    non_cdn.add(ip)
-        write_fresh_unique(cdn_rows, out_dir / "cdn-ips.tsv")
-        write_fresh_unique(non_cdn or ips, non_cdn_file)
+                cdn_name = str(rec.get("cdn_name") or "").strip()
+                waf_name = str(rec.get("waf_name") or "").strip()
+                cloud_name = str(rec.get("cloud_name") or "").strip()
+                item_name = str(rec.get("item") or "").strip()
+                is_proxy = (
+                    bool(rec.get("cdn"))
+                    or bool(rec.get("waf"))
+                    or is_proxy_provider_name(cdn_name)
+                    or is_proxy_provider_name(waf_name)
+                    or is_proxy_provider_name(cloud_name)
+                    or is_proxy_provider_name(item_name)
+                )
+                if is_proxy:
+                    prov = (cdn_name or waf_name or item_name or cloud_name or "cdn-waf").lower()
+                    cdn_ip_map.setdefault(ip, prov)
+
+    # Camada 3: CNAMEs de CDN/WAF/proxy detectados no dnsx.jsonl
+    cdn_host_reasons: dict[str, str] = {}
+    for host, cnames in host_to_cnames.items():
+        for cname in sorted(cnames):
+            prov = detect_proxy_cname(cname)
+            if prov:
+                cdn_host_reasons[host] = prov
+                break
+
+    for ip in ips:
+        if ip in cdn_ip_map:
+            continue
+        linked_hosts = ip_to_hosts.get(ip)
+        if linked_hosts and all(h in cdn_host_reasons for h in linked_hosts):
+            sample_prov = cdn_host_reasons[next(iter(linked_hosts))]
+            cdn_ip_map[ip] = f"cname:{sample_prov}"
+
+    # Subtracao estrita de conjuntos (nunca cai de volta para IPs de CDN quando todos sao proxy)
+    cdn_ip_rows = [f"{ip}\t{prov}" for ip, prov in sorted(cdn_ip_map.items())]
+    write_fresh_unique(cdn_ip_rows, out_dir / "cdn-ips.tsv")
+    if cfg.skip_cdn_services:
+        non_cdn_ips = sorted(ip for ip in ips if ip not in cdn_ip_map)
     else:
-        write_fresh_unique(ips, non_cdn_file)
+        non_cdn_ips = sorted(ips)
+    write_fresh_unique(non_cdn_ips, non_cdn_file)
+
+    # Classifica hosts resolvidos entre origem direta e atras de CDN/proxy
+    all_resolved = set(cfg.filter_excluded(read_lines(cfg.dirs["02_dns"] / "resolved-hosts.txt")))
+    all_resolved.update(host_to_ips.keys())
+    all_resolved.update(host_to_cnames.keys())
+    cdn_host_rows: list[str] = []
+    non_cdn_hosts: list[str] = []
+    for host in sorted(all_resolved):
+        h_ips = host_to_ips.get(host, set())
+        cname_prov = cdn_host_reasons.get(host)
+        ip_provs = {
+            cdn_ip_map.get(ip) or detect_proxy_ip(ip)
+            for ip in h_ips
+            if ip in cdn_ip_map or detect_proxy_ip(ip) is not None
+        }
+        all_ips_cdn = bool(h_ips) and all((ip in cdn_ip_map or detect_proxy_ip(ip) is not None) for ip in h_ips)
+        if cname_prov or all_ips_cdn:
+            prov = cname_prov or ",".join(sorted(p for p in ip_provs if p)) or "cdn"
+            cdn_host_rows.append(f"{host}\t{prov}\t{','.join(sorted(h_ips))}")
+        else:
+            non_cdn_hosts.append(host)
+
+    write_fresh_unique(cdn_host_rows, out_dir / "cdn-hosts.tsv")
+    write_fresh_unique(non_cdn_hosts, out_dir / "non-cdn-hosts.txt")
 
     if command_exists("mapcidr") and count_lines(non_cdn_file) > 0:
         run_cmd(
@@ -1964,7 +2343,11 @@ def stage_03_ips(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> N
             timeout=600,
         )
 
-    logger.log(f"[03_ips] Total IPs: {len(ips)} | Nao-CDN: {count_lines(non_cdn_file)}")
+    logger.log(
+        f"[03_ips] Total IPs: {len(ips)} | CDN/Proxy ignorados: {len(cdn_ip_map)} | "
+        f"Origem direta (nao-CDN): {len(non_cdn_ips)} | Hosts origem direta: {len(non_cdn_hosts)} | "
+        f"Hosts CDN/Proxy: {len(cdn_host_rows)}"
+    )
     ckpt.mark_stage(stage, "DONE")
 
 
@@ -1980,24 +2363,51 @@ def stage_04_ports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) ->
         return
     logger.banner("04 — PORT DISCOVERY (NON-CDN IPS)")
     out_dir = cfg.dirs[stage]
-    hosts_file = cfg.dirs["03_ips"] / "non-cdn-ips.txt"
-    if not hosts_file.exists() or count_lines(hosts_file) == 0:
-        hosts_file = cfg.dirs["02_dns"] / "resolved-hosts.txt"
-    if not hosts_file.exists() or count_lines(hosts_file) == 0:
-        logger.log("[04_ports] Sem IPs ou hosts resolvidos.")
+    cdn_ips = load_cdn_ip_set(cfg) if cfg.skip_cdn_services else set()
+    ips_stage_ran = (
+        (cfg.dirs["03_ips"] / "all-ips.txt").exists()
+        or (cfg.dirs["03_ips"] / "cdn-ips.tsv").exists()
+        or (cfg.dirs["03_ips"] / "non-cdn-ips.txt").exists()
+    )
+
+    raw_targets = read_lines(cfg.dirs["03_ips"] / "non-cdn-ips.txt")
+    if not raw_targets and not ips_stage_ran:
+        raw_targets = read_lines(cfg.dirs["03_ips"] / "ipv4.txt")
+        if not raw_targets and not cfg.skip_cdn_services:
+            raw_targets = read_lines(cfg.dirs["02_dns"] / "resolved-hosts.txt")
+
+    if cfg.skip_cdn_services:
+        filtered_targets = [t for t in raw_targets if not is_blocked_proxy_target(t, cdn_ips, set())]
+    else:
+        filtered_targets = list(raw_targets)
+
+    if not filtered_targets:
+        write_fresh_unique([], out_dir / "open-ports.txt")
+        write_fresh_unique([], out_dir / "open-hosts.txt")
+        write_fresh_unique([], out_dir / "unique-ports.txt")
+        if cfg.skip_cdn_services and (ips_stage_ran or cdn_ips):
+            logger.log("[04_ports] Nenhum IP de origem direta (nao-CDN) para escanear (IPs Cloudflare/CDN/proxy ignorados).")
+        else:
+            logger.log("[04_ports] Sem IPs ou hosts resolvidos.")
         ckpt.mark_stage(stage, "DONE")
         return
 
+    naabu_in = out_dir / "naabu-targets.txt"
+    write_fresh_unique(filtered_targets, naabu_in)
     naabu_jsonl = out_dir / "naabu.jsonl"
     top_ports = "1000" if cfg.profile == "deep" else "100"
+    naabu_cmd = [
+        "naabu", "-list", str(naabu_in),
+        "-top-ports", top_ports, "-rate", "100", "-c", "25",
+        "-scan-type", "CONNECT", "-Pn", "-json", "-silent", "-duc",
+        "-o", str(naabu_jsonl),
+    ]
+    if cfg.skip_cdn_services:
+        naabu_cmd.append("-exclude-cdn")
+
     run_cmd(
         cfg, ckpt, logger, stage, "naabu",
-        [
-            "naabu", "-list", str(hosts_file),
-            "-top-ports", top_ports, "-rate", "100", "-c", "25",
-            "-scan-type", "CONNECT", "-Pn", "-json", "-silent", "-duc",
-            "-o", str(naabu_jsonl),
-        ],
+        naabu_cmd,
         timeout=3600,
     )
     if STOP_EVENT.is_set():
@@ -2014,6 +2424,8 @@ def stage_04_ports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) ->
                 continue
             host = str(rec.get("ip") or rec.get("host") or "").strip()
             port = rec.get("port")
+            if cfg.skip_cdn_services and host and is_blocked_proxy_target(host, cdn_ips, set()):
+                continue
             if host and port:
                 open_pairs.add(f"{host}:{port}")
                 open_hosts.add(host)
@@ -2042,13 +2454,26 @@ def stage_05_services(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger)
     logger.banner("05 — TLS CERTIFICATES & SERVICE FINGERPRINTING")
     out_dir = cfg.dirs[stage]
 
-    tls_targets = set(read_lines(cfg.dirs["02_dns"] / "resolved-hosts.txt"))
+    cdn_ips = load_cdn_ip_set(cfg) if cfg.skip_cdn_services else set()
+    cdn_hosts = load_cdn_host_set(cfg) if cfg.skip_cdn_services else set()
+
+    non_cdn_hosts_file = cfg.dirs["03_ips"] / "non-cdn-hosts.txt"
+    if cfg.skip_cdn_services and non_cdn_hosts_file.exists():
+        tls_targets = set(read_lines(non_cdn_hosts_file))
+    else:
+        tls_targets = set(read_lines(cfg.dirs["02_dns"] / "resolved-hosts.txt"))
     tls_targets.update(read_lines(cfg.dirs["03_ips"] / "non-cdn-ips.txt"))
     tls_targets.update(read_lines(cfg.dirs["04_ports"] / "open-ports.txt"))
+    if cfg.skip_cdn_services:
+        tls_targets = {t for t in tls_targets if not is_blocked_proxy_target(t, cdn_ips, cdn_hosts)}
+
     tls_in = out_dir / "tls-targets.txt"
     write_fresh_unique(cfg.filter_excluded(tls_targets), tls_in)
 
-    if count_lines(tls_in) > 0 and command_exists("tlsx"):
+    if count_lines(tls_in) == 0:
+        if cfg.skip_cdn_services:
+            logger.log("[05_services] Nenhum alvo de origem direta (nao-CDN) para tlsx — pulado.")
+    elif command_exists("tlsx"):
         tls_jsonl = out_dir / "tlsx.jsonl"
         run_cmd(
             cfg, ckpt, logger, stage, "tlsx",
@@ -2076,8 +2501,10 @@ def stage_05_services(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger)
             save_unique(tls_domains, cfg.dirs["02_dns"] / "resolved-hosts.txt", cfg.dirs["diffs"] / "new-resolved.txt")
             logger.log(f"[05_services] Dominios extraidos de certificados TLS: {len(tls_domains)}")
 
-    # Nmap direcionado exclusivamente as portas confirmadas pelo naabu
+    # Nmap direcionado exclusivamente as portas confirmadas pelo naabu (nunca em IPs CDN/proxy)
     open_hosts = read_lines(cfg.dirs["04_ports"] / "open-hosts.txt")
+    if cfg.skip_cdn_services:
+        open_hosts = [h for h in open_hosts if not is_blocked_proxy_target(h, cdn_ips, cdn_hosts)]
     unique_ports = read_lines(cfg.dirs["04_ports"] / "unique-ports.txt")
     if cfg.profile != "fast" and command_exists("nmap") and open_hosts and unique_ports:
         if len(open_hosts) <= 100:
@@ -2096,6 +2523,8 @@ def stage_05_services(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger)
             )
         else:
             logger.log(f"[05_services] Nmap pulado: {len(open_hosts)} hosts excede o limite seguro de 100.")
+    elif cfg.skip_cdn_services and not open_hosts:
+        logger.log("[05_services] Nenhum IP de origem direta (nao-CDN) com portas abertas — nmap pulado.")
 
     ckpt.mark_stage(stage, "DONE")
 
@@ -2113,10 +2542,29 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
     logger.banner("06 — LIVE HTTP DISCOVERY & SCREENSHOTS")
     out_dir = cfg.dirs[stage]
 
-    targets = set(read_lines(cfg.dirs["02_dns"] / "resolved-hosts.txt"))
-    if not targets:
-        targets.update(read_lines(cfg.dirs["01_subdomains"] / "all-subdomains.txt"))
-    targets.update(read_lines(cfg.dirs["04_ports"] / "open-ports.txt"))
+    cdn_ips = load_cdn_ip_set(cfg)
+    cdn_hosts = load_cdn_host_set(cfg)
+    non_cdn_hosts_file = cfg.dirs["03_ips"] / "non-cdn-hosts.txt"
+
+    if cfg.skip_cdn_http:
+        logger.log("[06_http] --skip-cdn-http ativo: ignorando hosts/IPs atras de Cloudflare/CDNs/proxies.")
+        if non_cdn_hosts_file.exists():
+            targets = set(read_lines(non_cdn_hosts_file))
+        else:
+            targets = set(read_lines(cfg.dirs["02_dns"] / "resolved-hosts.txt"))
+        targets.update(read_lines(cfg.dirs["04_ports"] / "open-ports.txt"))
+        targets = {t for t in targets if not is_blocked_proxy_target(t, cdn_ips, cdn_hosts)}
+    else:
+        targets = set(read_lines(cfg.dirs["02_dns"] / "resolved-hosts.txt"))
+        if not targets:
+            targets.update(read_lines(cfg.dirs["01_subdomains"] / "all-subdomains.txt"))
+        targets.update(read_lines(cfg.dirs["04_ports"] / "open-ports.txt"))
+        if cfg.skip_cdn_services:
+            targets = {
+                t for t in targets
+                if not (is_raw_ip(t) and is_blocked_proxy_target(t, cdn_ips, set()))
+            }
+
     targets_file = out_dir / "httpx-targets.txt"
     write_fresh_unique(cfg.filter_excluded(targets), targets_file)
     if count_lines(targets_file) == 0:
@@ -2154,6 +2602,7 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
     urls_200: set[str] = set()
     live_hosts: set[str] = set()
     non_cdn_ips: set[str] = set()
+    newly_detected_cdn: set[str] = set()
     techs: set[str] = set()
 
     if http_jsonl.exists():
@@ -2172,8 +2621,13 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
                 if base:
                     live_hosts.add(normalize_host(base))
             hip = str(rec.get("host_ip") or "").strip()
-            if hip and not rec.get("cdn") and not cfg.is_excluded(hip):
-                non_cdn_ips.add(hip)
+            if hip and not cfg.is_excluded(hip):
+                cdn_name = str(rec.get("cdn_name") or "").strip()
+                prov = detect_proxy_ip(hip)
+                if rec.get("cdn") or prov or is_proxy_provider_name(cdn_name):
+                    newly_detected_cdn.add(f"{hip}\t{(cdn_name or prov or 'cdn').lower()}")
+                elif hip not in cdn_ips:
+                    non_cdn_ips.add(hip)
             if isinstance(rec.get("tech"), list):
                 techs.update(str(t) for t in rec["tech"] if t)
 
@@ -2181,7 +2635,9 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
     write_fresh_unique(urls_200, out_dir / "live-200.txt")
     write_fresh_unique(live_hosts, out_dir / "live-hosts.txt")
     write_fresh_unique(techs, cfg.dirs["07_technologies"] / "httpx-technologies.txt")
-    if non_cdn_ips and not (cfg.dirs["03_ips"] / "cdncheck.jsonl").exists():
+    if newly_detected_cdn:
+        save_unique(newly_detected_cdn, cfg.dirs["03_ips"] / "cdn-ips.tsv")
+    if non_cdn_ips and not (cfg.dirs["03_ips"] / "cdncheck.jsonl").exists() and not (cfg.dirs["03_ips"] / "non-cdn-ips.txt").exists():
         save_unique(non_cdn_ips, cfg.dirs["03_ips"] / "non-cdn-ips.txt")
 
     priority_re = re.compile(
@@ -2313,29 +2769,29 @@ def stage_08_urls(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
         add_urls(k_urls)
 
     def task_gau() -> None:
-        if not resolved_file.exists() or count_lines(resolved_file) == 0:
+        if not command_exists("gau"):
             return
         gau_out = out_dir / "gau.txt"
         _, out = run_cmd(
             cfg, ckpt, logger, stage, "gau",
             ["gau", "--threads", "5", "--timeout", "30", "--retries", "2", "--subs"],
-            output_file=gau_out, stdin_file=resolved_file, timeout=3600,
+            output_file=gau_out, stdin_text=f"{cfg.target}\n", timeout=1800,
         )
         add_urls(clean_lines(out) or read_lines(gau_out))
 
     def task_wayback() -> None:
-        if not resolved_file.exists() or count_lines(resolved_file) == 0:
+        if not command_exists("waybackurls"):
             return
         wb_out = out_dir / "waybackurls.txt"
         _, out = run_cmd(
             cfg, ckpt, logger, stage, "waybackurls",
             ["waybackurls"],
-            output_file=wb_out, stdin_file=resolved_file, timeout=3600,
+            output_file=wb_out, stdin_text=f"{cfg.target}\n", timeout=1800,
         )
         add_urls(clean_lines(out) or read_lines(wb_out))
 
     def task_gospider() -> None:
-        if not live_urls_file.exists() or count_lines(live_urls_file) == 0:
+        if not live_urls_file.exists() or count_lines(live_urls_file) == 0 or not command_exists("gospider"):
             return
         gs_dir = out_dir / "gospider"
         gs_dir.mkdir(parents=True, exist_ok=True)
@@ -3142,7 +3598,10 @@ def stage_14_reports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         ("Hosts resolvidos (DNS)", d["02_dns"] / "resolved-hosts.txt"),
         ("Hosts com CNAME", d["02_dns"] / "cname-hosts.txt"),
         ("IPv4 unicos", d["03_ips"] / "ipv4.txt"),
-        ("IPv4 nao-CDN", d["03_ips"] / "non-cdn-ips.txt"),
+        ("IPv4 CDN/Proxy ignorados", d["03_ips"] / "cdn-ips.tsv"),
+        ("IPv4 origem direta (nao-CDN)", d["03_ips"] / "non-cdn-ips.txt"),
+        ("Hosts origem direta (nao-CDN)", d["03_ips"] / "non-cdn-hosts.txt"),
+        ("Hosts atras de CDN/Proxy", d["03_ips"] / "cdn-hosts.tsv"),
         ("Portas abertas (host:porta)", d["04_ports"] / "open-ports.txt"),
         ("URLs HTTP vivas", d["06_http"] / "live-urls.txt"),
         ("URLs HTTP 200", d["06_http"] / "live-200.txt"),
@@ -3301,6 +3760,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   python3 reconbot.py exemplo.com --only secrets --skip-install   # roda so os 8 scanners de secrets
   python3 reconbot.py exemplo.com --reset-failed --skip-install   # retoma reexecutando so o que falhou
   python3 reconbot.py exemplo.com --status                        # mostra progresso do checkpoint
+  python3 reconbot.py exemplo.com --skip-cdn-http --skip-install  # ignora Cloudflare/CDNs tambem no HTTP
 
 Etapas (e aliases para --only / --start):
   01_subdomains (subdomains, subs)     08_urls (urls, katana, gau, uro)
@@ -3348,6 +3808,8 @@ Variaveis de ambiente opcionais:
     p.add_argument("--max-js-bytes", type=int, default=5_242_880, help="Tamanho maximo por arquivo JS em bytes (padrao: 5MB)")
     p.add_argument("--kingfisher-validate", action="store_true", help="Habilita validacao ativa de chaves no Kingfisher")
     p.add_argument("--trufflehog-verify", action="store_true", help="Habilita verificacao ativa de chaves no TruffleHog")
+    p.add_argument("--include-cdn", action="store_true", help="Inclui IPs de Cloudflare/CDNs/proxies no scan de portas e servicos (padrao: ignorados)")
+    p.add_argument("--skip-cdn-http", action="store_true", help="Pula tambem o probing HTTP (06_http) em hosts atras de Cloudflare/CDNs/proxies")
     return p
 
 
@@ -3429,6 +3891,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         max_js_bytes=max(1024, args.max_js_bytes),
         kingfisher_validate=args.kingfisher_validate,
         trufflehog_verify=args.trufflehog_verify,
+        skip_cdn_services=not args.include_cdn,
+        skip_cdn_http=args.skip_cdn_http,
     )
 
     if cfg.status_only:
