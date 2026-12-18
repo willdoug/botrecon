@@ -182,6 +182,7 @@ class ReconConfig:
     install_only: bool = False
     skip_install: bool = False
     update_tools: bool = True
+    verbose_install: bool = False
     force: bool = False
     reset_failed: bool = False
     only_stage: Optional[str] = None
@@ -676,28 +677,77 @@ class ToolInstaller:
         env_extra: Optional[dict[str, str]] = None,
         cwd: Optional[Path] = None,
     ) -> int:
+        if STOP_EVENT.is_set():
+            return 130
         env = os.environ.copy()
         if env_extra:
             env.update(env_extra)
         append_text(self.log_path, f"\n[{now_str()}] $ {' '.join(cmd)}\n")
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="ignore",
-                timeout=timeout,
+                bufsize=1,
                 env=env,
                 cwd=str(cwd) if cwd else None,
             )
-            if proc.stdout:
-                append_text(self.log_path, proc.stdout[-12000:] + "\n")
-            return proc.returncode
+            out_q: "queue.Queue[Optional[str]]" = queue.Queue()
+            threading.Thread(target=_reader_thread, args=(proc.stdout, out_q), daemon=True).start()
+            start_ts = time.monotonic()
+            done = False
+            while not done:
+                if STOP_EVENT.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    append_text(self.log_path, "[INTERRUPTED]\n")
+                    return 130
+                if time.monotonic() - start_ts > timeout:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    append_text(self.log_path, f"[TIMEOUT={timeout}s]\n")
+                    return 124
+                try:
+                    item = out_q.get(timeout=0.1)
+                    if item is None:
+                        done = True
+                    else:
+                        append_text(self.log_path, item)
+                        if self.cfg.verbose_install:
+                            with PRINT_LOCK:
+                                print(item, end="", flush=True)
+                except queue.Empty:
+                    pass
+            return proc.wait()
         except Exception as exc:
             append_text(self.log_path, f"[EXCEPTION] {exc}\n")
             return 1
+
+    @staticmethod
+    def _dpkg_installed(pkg: str) -> bool:
+        try:
+            res = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Status}", pkg],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            return res.returncode == 0 and "install ok installed" in (res.stdout or "")
+        except Exception:
+            return False
 
     def _download(self, url: str, dest: Path, timeout: int = 120) -> bool:
         try:
@@ -717,25 +767,41 @@ class ToolInstaller:
             return
         self.logger.log("[DEPS] Verificando pacotes base do sistema...")
         if command_exists("apt-get"):
-            env_apt = {"DEBIAN_FRONTEND": "noninteractive"}
-            base_missing = any(not command_exists(b) for b in ("git", "curl", "jq", "python3", "nmap", "prips", "pipx"))
-            if self.cfg.update_tools or base_missing:
-                self._exec(self.sudo + ["apt-get", "update", "-qq"], env_extra=env_apt)
+            env_apt = {
+                "DEBIAN_FRONTEND": "noninteractive",
+                "NEEDRESTART_MODE": "a",
+                "APT_LISTCHANGES_FRONTEND": "none",
+            }
+            dpkg_opts = [
+                "-o", "Dpkg::Options::=--force-confdef",
+                "-o", "Dpkg::Options::=--force-confold",
+            ]
+            base_pkgs = [
+                "git", "curl", "wget", "jq", "unzip", "tar", "ca-certificates",
+                "build-essential", "gcc", "make", "pkg-config", "libpcap-dev",
+                "python3", "python3-pip", "python3-venv", "pipx", "prips", "nmap",
+            ]
+            missing_pkgs = [p for p in base_pkgs if not self._dpkg_installed(p)]
+            if not command_exists("massdns") and not self._dpkg_installed("massdns"):
+                missing_pkgs.append("massdns")
+            need_chrome = not any(command_exists(c) for c in ("chromium", "chromium-browser", "google-chrome"))
+
+            if missing_pkgs or need_chrome:
+                self.logger.log("[DEPS] Atualizando indice apt-get...")
+                self._exec(self.sudo + ["apt-get", "update", "-qq"], timeout=180, env_extra=env_apt)
+            if missing_pkgs:
+                self.logger.log(f"[DEPS] Instalando pacotes apt ausentes ({len(missing_pkgs)}): {' '.join(missing_pkgs)}")
                 self._exec(
-                    self.sudo
-                    + [
-                        "apt-get", "install", "-y", "-qq",
-                        "git", "curl", "wget", "jq", "unzip", "tar", "ca-certificates",
-                        "build-essential", "gcc", "make", "pkg-config", "libpcap-dev",
-                        "python3", "python3-pip", "python3-venv", "pipx", "prips", "nmap",
-                    ],
+                    self.sudo + ["apt-get", "install", "-y", "-qq", *dpkg_opts, *missing_pkgs],
+                    timeout=300,
                     env_extra=env_apt,
                 )
-                if not command_exists("massdns"):
-                    self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", "massdns"], env_extra=env_apt)
-                if not any(command_exists(c) for c in ("chromium", "chromium-browser", "google-chrome")):
-                    if self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", "chromium"], env_extra=env_apt) != 0:
-                        self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", "chromium-browser"], env_extra=env_apt)
+            else:
+                self.logger.log("[DEPS] Todos os pacotes base apt ja estao instalados.")
+            if need_chrome:
+                self.logger.log("[DEPS] Instalando chromium para screenshots (gowitness)...")
+                if self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", *dpkg_opts, "chromium"], timeout=300, env_extra=env_apt) != 0:
+                    self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", *dpkg_opts, "chromium-browser"], timeout=300, env_extra=env_apt)
         elif command_exists("dnf"):
             self._exec(
                 self.sudo
@@ -804,6 +870,8 @@ class ToolInstaller:
         enrich_path()
 
     def ensure_go_tool(self, bin_name: str, module: str, cgo: Optional[str] = None) -> None:
+        if STOP_EVENT.is_set():
+            return
         if command_exists(bin_name) and not self.cfg.update_tools:
             return
         if not command_exists("go"):
@@ -812,8 +880,10 @@ class ToolInstaller:
         self.logger.log(f"[DEPS] Instalando/atualizando (go): {bin_name}")
         extra = {"CGO_ENABLED": cgo} if cgo is not None else None
         rc = self._exec(["go", "install", "-v", module], timeout=600, env_extra=extra)
-        if rc != 0:
-            self.logger.log(f"[AVISO] Falha ao instalar/atualizar {bin_name} (ver {self.log_path}).")
+        if rc == 0:
+            self.logger.log(f"[DEPS] [OK] {bin_name}")
+        else:
+            self.logger.log(f"[AVISO] Falha ao instalar/atualizar {bin_name} (rc={rc}, ver {self.log_path}).")
 
     def ensure_pd_tools(self) -> None:
         self.ensure_go_tool("pdtm", "github.com/projectdiscovery/pdtm/cmd/pdtm@latest")
@@ -996,8 +1066,14 @@ class ToolInstaller:
         self.install_sys_packages()
         self.ensure_go_toolchain()
         self.ensure_pd_tools()
-        for bin_name, mod, cgo in self.GO_TOOLS:
-            self.ensure_go_tool(bin_name, mod, cgo)
+        go_workers = min(3, max(1, self.cfg.jobs))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=go_workers) as pool:
+            futs = [pool.submit(self.ensure_go_tool, bin_name, mod, cgo) for bin_name, mod, cgo in self.GO_TOOLS]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    fut.result()
+                except Exception as exc:
+                    self.logger.log(f"[AVISO] Erro em go install paralelo: {exc}")
         self.ensure_binary_tools()
         self.ensure_pipx_tools()
         self.ensure_helpers_and_wordlists()
@@ -2759,6 +2835,7 @@ Variaveis de ambiente opcionais:
     p.add_argument("--install-only", action="store_true", help="Instala/atualiza todas as ferramentas e encerra")
     p.add_argument("--no-update", action="store_true", help="Instala apenas ferramentas ausentes (nao atualiza existentes)")
     p.add_argument("--skip-install", action="store_true", help="Pula verificacao/instalacao de dependencias")
+    p.add_argument("--verbose-install", action="store_true", help="Exibe saida detalhada da instalacao em tempo real")
     p.add_argument("--status", action="store_true", help="Exibe estado do checkpoint e contagens sem executar")
     p.add_argument("--only", dest="only_stage", help="Executa apenas uma etapa (ex: 10_secrets, secrets, js, dns, nuclei)")
     p.add_argument("--start", dest="start_stage", help="Inicia a partir de uma etapa especifica ate o final")
@@ -2805,6 +2882,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             profile=profile,
             install_only=True,
             update_tools=not args.no_update,
+            verbose_install=args.verbose_install,
         )
         cfg.init_dirs(create=False)
         cfg.dirs["14_reports"].mkdir(parents=True, exist_ok=True)
@@ -2846,6 +2924,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         parallel=not args.no_parallel,
         skip_install=args.skip_install,
         update_tools=not args.no_update,
+        verbose_install=args.verbose_install,
         force=args.force,
         reset_failed=args.reset_failed,
         only_stage=only_stage,
