@@ -117,6 +117,57 @@ def find_go_binary() -> Optional[str]:
     return None
 
 
+def is_pd_httpx(bin_path: str) -> bool:
+    """Verify binary is ProjectDiscovery's httpx (not Python's python3-httpx CLI)."""
+    try:
+        res = subprocess.run([bin_path, "-version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=8)
+        out = (res.stdout or "").lower()
+        if "usage: httpx [options] url" in out:
+            return False
+        if "projectdiscovery" in out or "current version:" in out:
+            return True
+    except Exception:
+        pass
+    try:
+        res = subprocess.run([bin_path, "-h"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=8)
+        out = (res.stdout or "").lower()
+        return "-status-code" in out and "usage: httpx [options] url" not in out
+    except Exception:
+        return False
+
+
+def find_pd_httpx() -> Optional[str]:
+    """Locate ProjectDiscovery's httpx binary (also checking Kali's httpx-toolkit)."""
+    exe = "httpx.exe" if os.name == "nt" else "httpx"
+    home = Path.home()
+    raw_cands: list[Path] = [
+        Path("/usr/local/bin") / exe,
+        home / ".pdtm" / "go" / "bin" / exe,
+        Path("/root/.pdtm/go/bin") / exe,
+        home / "go" / "bin" / exe,
+        Path("/root/go/bin") / exe,
+    ]
+    for name in ("httpx-toolkit", "httpx"):
+        w = shutil.which(name)
+        if w:
+            raw_cands.append(Path(w))
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        for name in (exe, "httpx-toolkit"):
+            raw_cands.append(Path(d) / name)
+
+    seen: set[str] = set()
+    for cand in raw_cands:
+        s = str(cand)
+        if s in seen:
+            continue
+        seen.add(s)
+        if cand.is_file() and os.access(cand, os.X_OK) and is_pd_httpx(s):
+            return s
+    return None
+
+
 def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1284,7 +1335,8 @@ class ToolInstaller:
         for tool_name, mod in pd_target.items():
             if STOP_EVENT.is_set():
                 return
-            if command_exists(tool_name) and not self.cfg.update_tools:
+            installed = bool(find_pd_httpx()) if tool_name == "httpx" else command_exists(tool_name)
+            if installed and not self.cfg.update_tools:
                 continue
             repo_name = "chaos-client" if tool_name == "chaos" else tool_name
             self.logger.log(f"[DEPS] Instalando/atualizando (GitHub release): {tool_name}")
@@ -1444,8 +1496,8 @@ class ToolInstaller:
         bins = list(self.CORE_INVENTORY_BINS)
         if self.cfg.install_extras:
             bins.extend(self.EXTRA_INVENTORY_BINS)
-        present = [b for b in bins if command_exists(b)]
-        missing = [b for b in bins if not command_exists(b)]
+        present = [b for b in bins if (bool(find_pd_httpx()) if b == "httpx" else command_exists(b))]
+        missing = [b for b in bins if not (bool(find_pd_httpx()) if b == "httpx" else command_exists(b))]
         sf_ok = (SCRIPT_DIR / "SecretFinder" / "SecretFinder.py").is_file() or command_exists("SecretFinder")
         mode_lbl = "core+extras" if self.cfg.install_extras else "core enxuto"
         self.logger.log(f"[DEPS] Inventario ({mode_lbl}): {len(present)}/{len(bins)} binarios OK | SecretFinder={'OK' if sf_ok else 'AUSENTE'}")
@@ -2072,11 +2124,17 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
         ckpt.mark_stage(stage, "DONE")
         return
 
+    httpx_bin = find_pd_httpx()
+    if not httpx_bin:
+        logger.log("[ERRO] [06_http] ProjectDiscovery httpx nao encontrado (o /usr/bin/httpx do Kali e o pacote Python). Rode --install-only --no-update.")
+        ckpt.mark_stage(stage, "FAILED", reason="pd httpx missing")
+        return
+
     http_jsonl = out_dir / "httpx.jsonl"
-    run_cmd(
+    rc_httpx, _ = run_cmd(
         cfg, ckpt, logger, stage, "httpx",
         [
-            "httpx", "-l", str(targets_file), "-json",
+            httpx_bin, "-l", str(targets_file), "-json",
             "-sc", "-cl", "-ct", "-location", "-favicon", "-jarm", "-rt",
             "-title", "-server", "-td", "-cpe", "-wp", "-method", "-ws",
             "-ip", "-cname", "-asn", "-cdn", "-probe", "-tls-grab", "-hash", "sha256",
@@ -2087,6 +2145,9 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
         timeout=3600,
     )
     if STOP_EVENT.is_set():
+        return
+    if rc_httpx != 0 and not http_jsonl.exists():
+        ckpt.mark_stage(stage, "FAILED", reason=f"httpx exit={rc_httpx}")
         return
 
     live_urls: set[str] = set()
@@ -2444,12 +2505,13 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
         return
 
     live_js_file = out_dir / "js-urls-live.txt"
-    if command_exists("httpx"):
+    httpx_bin = find_pd_httpx()
+    if httpx_bin:
         raw_live = out_dir / "js-live-raw.txt"
         run_cmd(
             cfg, ckpt, logger, stage, "js-httpx",
             [
-                "httpx", "-l", str(cand_file), "-mc", "200", "-silent",
+                httpx_bin, "-l", str(cand_file), "-mc", "200", "-silent",
                 "-timeout", "10", "-retries", "1", "-threads", str(cfg.threads),
                 "-rl", str(cfg.rate_limit), "-no-color", "-duc", "-o", str(raw_live),
             ],
@@ -2873,12 +2935,13 @@ def stage_12_files_dirs(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
     probe_urls = [f"{base}/{p}" for base in bases for p in sensitive_paths]
     probe_in = out_dir / "sensitive-candidates.txt"
     write_fresh_unique(probe_urls, probe_in)
-    if probe_urls and command_exists("httpx"):
+    httpx_bin = find_pd_httpx()
+    if probe_urls and httpx_bin:
         probe_jsonl = out_dir / "sensitive-live.jsonl"
         run_cmd(
             cfg, ckpt, logger, stage, "httpx-sensitive-files",
             [
-                "httpx", "-l", str(probe_in), "-mc", "200,403", "-json", "-sc", "-cl", "-ct",
+                httpx_bin, "-l", str(probe_in), "-mc", "200,403", "-json", "-sc", "-cl", "-ct",
                 "-timeout", "8", "-retries", "1", "-threads", str(cfg.threads),
                 "-rl", str(cfg.rate_limit), "-no-color", "-duc", "-o", str(probe_jsonl),
             ],
