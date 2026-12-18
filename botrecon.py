@@ -1,2932 +1,2922 @@
 #!/usr/bin/env python3
+"""
+reconbot.py - Unified Authorized Deep Reconnaissance & Secret Exposure Pipeline
 
+Features:
+- Pure Python 3 standard library (no external pip deps required to launch)
+- Thread-safe atomic JSON checkpointing per tool and stage (safe Ctrl+C resume)
+- Non-blocking subprocess runner with real timeouts and separate stdout/stderr
+- Controlled parallel execution (ThreadPoolExecutor) for independent phases
+- Built-in dependency installer & updater (--install-only / --no-update / --skip-install)
+- Out-of-scope exclusion filter (--exclude) and incremental run diffs
+- Full JS static analysis & 8-engine secret detection suite
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
 import json
 import os
+import platform
+import queue
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
+import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Callable, Iterable, Optional
 
-# ============================================================
-# RECONBOT 2026
-# Sequential Deep Recon Pipeline
-# ============================================================
+SCRIPT_DIR = Path(__file__).resolve().parent
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+FQDN_RE = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+IPV4_RE = re.compile(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b")
+URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
-TARGET = "EXAMPLE.com"
-
-BASE_DIR = Path("recon_results") / TARGET.replace("/", "_")
-THREADS = 30
-
-SECLists = Path("/opt/SecLists")
-
-# ============================================================
-# WORDLISTS
-# Apenas referências.
-# NENHUMA wordlist é copiada para o alvo.
-# ============================================================
-
-WORDLIST_SOURCES = {
-    "dns": [
-        SECLists / "Discovery/DNS/subdomains-top1million-5000.txt",
-        SECLists / "Discovery/DNS/subdomains-top1million-20000.txt",
-        SECLists / "Discovery/DNS/bitquark-subdomains-top100000.txt",
-        SECLists / "Discovery/DNS/namelist.txt",
-        SECLists / "Discovery/DNS/fierce-hostlist.txt",
-    ],
-
-    "web": [
-        SECLists / "Discovery/Web-Content/DirBuster-2007_directory-list-lowercase-2.3-medium.txt",
-        SECLists / "Discovery/Web-Content/raft-medium-directories.txt",
-        SECLists / "Discovery/Web-Content/trickest-robots-disallowed-wordlists/top-10000.txt",
-        Path("/usr/share/wordlists/dirb/common.txt"),
-    ],
-
-    "files": [
-        SECLists / "Discovery/Web-Content/raft-medium-files.txt",
-        SECLists / "Discovery/Web-Content/raft-medium-words.txt",
-    ],
-}
-
-# ============================================================
-# DIRETÓRIOS
-# ============================================================
-
-DIRS = {
-    "00_wordlists": BASE_DIR / "00_wordlists",
-    "01_subdomains": BASE_DIR / "01_subdomains",
-    "02_dns": BASE_DIR / "02_dns",
-    "03_ips": BASE_DIR / "03_ips",
-    "04_ports": BASE_DIR / "04_ports",
-    "05_services": BASE_DIR / "05_services",
-    "06_http": BASE_DIR / "06_http",
-    "07_technologies": BASE_DIR / "07_technologies",
-    "08_urls": BASE_DIR / "08_urls",
-    "09_endpoints": BASE_DIR / "09_endpoints",
-    "10_files": BASE_DIR / "10_files",
-    "11_directories": BASE_DIR / "11_directories",
-    "12_vulnerabilities": BASE_DIR / "12_vulnerabilities",
-    "13_reports": BASE_DIR / "13_reports",
-}
-
-for directory in DIRS.values():
-    directory.mkdir(parents=True, exist_ok=True)
-
-REPORT = DIRS["13_reports"] / "REPORT.md"
-COMMAND_LOG = DIRS["13_reports"] / "commands.log"
-CHECKPOINT = DIRS["13_reports"] / "checkpoint.json"
-
-STOP_REQUESTED = False
+STOP_EVENT = threading.Event()
+PRINT_LOCK = threading.Lock()
+FILE_LOCK = threading.Lock()
 
 
-# ============================================================
-# UTILIDADES
-# ============================================================
+def enrich_path() -> None:
+    """Ensure Go, PDTM, pipx, and local user binary directories are on PATH."""
+    home = Path.home()
+    candidates = [
+        Path("/usr/local/go/bin"),
+        Path("/usr/local/bin"),
+        Path("/root/go/bin"),
+        Path("/root/.pdtm/go/bin"),
+        home / ".pdtm" / "go" / "bin",
+        home / "go" / "bin",
+        home / ".local" / "bin",
+        home / ".local" / "go" / "bin",
+    ]
+    sep = os.pathsep
+    current = os.environ.get("PATH", "").split(sep)
+    additions = [str(p) for p in candidates if str(p) not in current]
+    if additions:
+        os.environ["PATH"] = sep.join(additions + current)
 
-def now():
+
+def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def log(message):
-    print(f"[{now()}] {message}", flush=True)
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
 
 
-def banner(message):
-    print()
-    print("=" * 78)
-    print(message)
-    print("=" * 78)
-    print(flush=True)
+def safe_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", value).strip("_") or "item"
 
 
-def command_exists(command):
-    return shutil.which(command) is not None
+def command_exists(cmd: str) -> bool:
+    return shutil.which(cmd) is not None
 
 
-def write_file(path, content):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    path.write_text(
-        content,
-        encoding="utf-8",
-        errors="ignore",
-    )
-
-
-def append_file(path, content):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    with path.open(
-        "a",
-        encoding="utf-8",
-        errors="ignore",
-    ) as f:
-        f.write(content)
-
-
-def clean_lines(text):
-    result = set()
-
-    for line in text.splitlines():
-        line = line.strip()
-
+def clean_lines(text: str) -> list[str]:
+    result: set[str] = set()
+    for raw in text.splitlines():
+        line = strip_ansi(raw).strip()
         if not line:
             continue
-
         result.add(line)
-
     return sorted(result)
 
 
-def read_lines(path):
-    path = Path(path)
-
+def read_lines(path: Path) -> list[str]:
     if not path.exists():
         return []
-
     try:
-        return clean_lines(
-            path.read_text(
+        return clean_lines(path.read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return []
+
+
+def write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FILE_LOCK:
+        path.write_text(content, encoding="utf-8", errors="ignore")
+
+
+def append_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FILE_LOCK:
+        with path.open("a", encoding="utf-8", errors="ignore") as fh:
+            fh.write(content)
+
+
+def save_unique(lines: Iterable[str], path: Path, diff_path: Optional[Path] = None) -> list[str]:
+    """Merge/save sorted unique lines thread-safely and optionally record newly added items."""
+    incoming = {strip_ansi(str(x)).strip() for x in lines if str(x).strip()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FILE_LOCK:
+        existing = set(read_lines(path)) if path.exists() else set()
+        new_items = sorted(incoming - existing)
+        merged = sorted(existing | incoming)
+        path.write_text("\n".join(merged) + ("\n" if merged else ""), encoding="utf-8", errors="ignore")
+        if diff_path and new_items:
+            diff_path.parent.mkdir(parents=True, exist_ok=True)
+            prev_diff = set(read_lines(diff_path)) if diff_path.exists() else set()
+            merged_diff = sorted(prev_diff | set(new_items))
+            diff_path.write_text(
+                "\n".join(merged_diff) + ("\n" if merged_diff else ""),
                 encoding="utf-8",
                 errors="ignore",
             )
-        )
-    except Exception:
-        return []
+    return merged
 
 
-def save_unique(lines, path):
-    if isinstance(lines, str):
-        lines = lines.splitlines()
-
-    cleaned = sorted(
-        set(
-            str(x).strip()
-            for x in lines
-            if str(x).strip()
-        )
-    )
-
-    write_file(
-        path,
-        "\n".join(cleaned) +
-        ("\n" if cleaned else ""),
-    )
-
+def write_fresh_unique(lines: Iterable[str], path: Path) -> list[str]:
+    cleaned = sorted({strip_ansi(str(x)).strip() for x in lines if str(x).strip()})
+    write_text(path, "\n".join(cleaned) + ("\n" if cleaned else ""))
     return cleaned
 
 
-def safe_name(value):
-    return re.sub(
-        r"[^A-Za-z0-9_.-]",
-        "_",
-        value,
-    )
+def count_lines(path: Path) -> int:
+    return len(read_lines(path))
 
 
-# ============================================================
-# CHECKPOINT
-# ============================================================
+def normalize_host(value: str) -> str:
+    v = strip_ansi(value).strip().lower()
+    v = re.sub(r"^https?://", "", v)
+    v = v.split("/")[0].split("?")[0].split("#")[0]
+    v = v.split(":")[0]
+    v = v.lstrip("*.").strip(".")
+    return v
 
-def load_checkpoint():
 
-    if not CHECKPOINT.exists():
-        return {
-            "target": TARGET,
-            "started": now(),
-            "updated": now(),
-            "stages": {},
-            "tools": {},
-        }
-
+def extract_base_url(url: str) -> Optional[str]:
     try:
-        state = json.loads(
-            CHECKPOINT.read_text(
-                encoding="utf-8",
-            )
-        )
+        parsed = urllib.parse.urlparse(url.strip())
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+    except ValueError:
+        return None
+    return None
 
-        state.setdefault("target", TARGET)
-        state.setdefault("stages", {})
-        state.setdefault("tools", {})
 
-        return state
+@dataclass
+class ReconConfig:
+    target: str
+    output_dir: Path
+    profile: str = "standard"  # fast | standard | deep
+    jobs: int = 4
+    threads: int = 30
+    rate_limit: int = 50
+    nuclei_rl: int = 20
+    nuclei_conc: int = 15
+    parallel: bool = True
+    install_only: bool = False
+    skip_install: bool = False
+    update_tools: bool = True
+    force: bool = False
+    reset_failed: bool = False
+    only_stage: Optional[str] = None
+    start_stage: Optional[str] = None
+    status_only: bool = False
+    exclude_file: Optional[Path] = None
+    seclists_dir: Optional[Path] = None
+    max_js_files: int = 500
+    max_js_bytes: int = 5_242_880
+    kingfisher_validate: bool = False
+    trufflehog_verify: bool = False
+    run_id: str = field(default_factory=lambda: datetime.now().strftime("%Y%m%d_%H%M%S"))
+    excludes: list[str] = field(default_factory=list)
+    dirs: dict[str, Path] = field(default_factory=dict)
 
-    except Exception:
-
-        return {
-            "target": TARGET,
-            "started": now(),
-            "updated": now(),
-            "stages": {},
-            "tools": {},
+    def init_dirs(self, create: bool = True) -> None:
+        base = self.output_dir
+        self.dirs = {
+            "00_wordlists": base / "00_wordlists",
+            "01_subdomains": base / "01_subdomains",
+            "02_dns": base / "02_dns",
+            "03_ips": base / "03_ips",
+            "04_ports": base / "04_ports",
+            "05_services": base / "05_services",
+            "06_http": base / "06_http",
+            "07_technologies": base / "07_technologies",
+            "08_urls": base / "08_urls",
+            "09_js": base / "09_js",
+            "09_js_files": base / "09_js" / "files",
+            "10_secrets": base / "10_secrets",
+            "11_endpoints": base / "11_endpoints",
+            "11_gf": base / "11_endpoints" / "gf",
+            "12_files_dirs": base / "12_files_dirs",
+            "13_vulnerabilities": base / "13_vulnerabilities",
+            "14_reports": base / "14_reports",
+            "diffs": base / "14_reports" / "diffs" / self.run_id,
         }
+        if create:
+            for d in self.dirs.values():
+                d.mkdir(parents=True, exist_ok=True)
+        if self.exclude_file and self.exclude_file.is_file():
+            pats: list[str] = []
+            for line in self.exclude_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip().lower()
+                if s and not s.startswith("#"):
+                    pats.append(s)
+            self.excludes = pats
+
+    @property
+    def report_path(self) -> Path:
+        return self.dirs["14_reports"] / "REPORT.md"
+
+    @property
+    def command_log(self) -> Path:
+        return self.dirs["14_reports"] / "commands.log"
+
+    @property
+    def install_log(self) -> Path:
+        return self.dirs["14_reports"] / "install.log"
+
+    @property
+    def checkpoint_path(self) -> Path:
+        return self.dirs["14_reports"] / "checkpoint.json"
+
+    def is_excluded(self, item: str) -> bool:
+        low = item.lower()
+        return any(pat in low for pat in self.excludes)
+
+    def filter_excluded(self, items: Iterable[str]) -> list[str]:
+        if not self.excludes:
+            return list(items)
+        return [x for x in items if not self.is_excluded(x)]
+
+    def valid_target_host(self, host: str) -> bool:
+        h = normalize_host(host)
+        if not h or self.is_excluded(h):
+            return False
+        return h == self.target or h.endswith("." + self.target)
 
 
-STATE = load_checkpoint()
+class Logger:
+    def __init__(self, log_file: Optional[Path] = None) -> None:
+        self.log_file = log_file
+
+    def log(self, message: str) -> None:
+        line = f"[{now_str()}] {message}"
+        with PRINT_LOCK:
+            print(line, flush=True)
+        if self.log_file:
+            append_text(self.log_file, line + "\n")
+
+    def banner(self, title: str) -> None:
+        block = f"\n{'=' * 78}\n{title}\n{'=' * 78}\n"
+        with PRINT_LOCK:
+            print(block, end="", flush=True)
+        if self.log_file:
+            append_text(self.log_file, block)
 
 
-def save_checkpoint():
+class CheckpointManager:
+    """Thread-safe atomic JSON checkpoint store."""
 
-    STATE["updated"] = now()
+    def __init__(self, path: Path, target: str) -> None:
+        self.path = path
+        self.target = target
+        self._lock = threading.Lock()
+        self.state = self._load()
 
-    tmp = CHECKPOINT.with_suffix(".tmp")
+    def _default(self) -> dict:
+        ts = now_str()
+        return {"target": self.target, "started": ts, "updated": ts, "stages": {}, "tools": {}}
 
-    tmp.write_text(
-        json.dumps(
-            STATE,
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    def _load(self) -> dict:
+        if not self.path.exists():
+            return self._default()
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data.setdefault("target", self.target)
+            data.setdefault("stages", {})
+            data.setdefault("tools", {})
+            return data
+        except Exception:
+            return self._default()
 
-    tmp.replace(CHECKPOINT)
+    def save(self) -> None:
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.state["updated"] = now_str()
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self.state, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.path)
 
+    def reset_failed(self) -> int:
+        cleared = 0
+        with self._lock:
+            for key in list(self.state.get("tools", {}).keys()):
+                if self.state["tools"][key].get("status") in ("FAILED", "RUNNING"):
+                    del self.state["tools"][key]
+                    cleared += 1
+            for key in list(self.state.get("stages", {}).keys()):
+                if self.state["stages"][key].get("status") in ("FAILED", "RUNNING"):
+                    del self.state["stages"][key]
+                    cleared += 1
+        if cleared:
+            self.save()
+        return cleared
 
-def tool_key(stage, tool):
-    return f"{stage}:{tool}"
+    @staticmethod
+    def _tool_key(stage: str, tool: str) -> str:
+        return f"{stage}:{tool}"
 
+    def is_tool_done(self, stage: str, tool: str) -> bool:
+        with self._lock:
+            return self.state.get("tools", {}).get(self._tool_key(stage, tool), {}).get("status") == "DONE"
 
-def is_tool_done(stage, tool):
+    def mark_tool(self, stage: str, tool: str, status: str, output: Optional[Path] = None, reason: str = "") -> None:
+        with self._lock:
+            entry: dict[str, str] = {"status": status, "updated": now_str()}
+            if output:
+                entry["output"] = str(output)
+            if reason:
+                entry["reason"] = reason
+            self.state.setdefault("tools", {})[self._tool_key(stage, tool)] = entry
+        self.save()
 
-    return (
-        STATE
-        .get("tools", {})
-        .get(tool_key(stage, tool), {})
-        .get("status")
-        == "DONE"
-    )
+    def is_stage_done(self, stage: str) -> bool:
+        with self._lock:
+            return self.state.get("stages", {}).get(stage, {}).get("status") == "DONE"
 
-
-def mark_tool_running(stage, tool):
-
-    STATE.setdefault("tools", {})[
-        tool_key(stage, tool)
-    ] = {
-        "status": "RUNNING",
-        "started": now(),
-    }
-
-    save_checkpoint()
-
-
-def mark_tool_done(stage, tool, output=None):
-
-    data = {
-        "status": "DONE",
-        "finished": now(),
-    }
-
-    if output:
-        data["output"] = str(output)
-
-    STATE.setdefault("tools", {})[
-        tool_key(stage, tool)
-    ] = data
-
-    save_checkpoint()
-
-
-def mark_tool_failed(stage, tool, reason=""):
-
-    STATE.setdefault("tools", {})[
-        tool_key(stage, tool)
-    ] = {
-        "status": "FAILED",
-        "finished": now(),
-        "reason": reason,
-    }
-
-    save_checkpoint()
-
-
-def stage_done(stage):
-
-    return (
-        STATE
-        .get("stages", {})
-        .get(stage, {})
-        .get("status")
-        == "DONE"
-    )
+    def mark_stage(self, stage: str, status: str, reason: str = "") -> None:
+        with self._lock:
+            entry = {"status": status, "updated": now_str()}
+            if reason:
+                entry["reason"] = reason
+            self.state.setdefault("stages", {})[stage] = entry
+        self.save()
 
 
-def mark_stage_done(stage):
+def _reader_thread(stream, out_queue: "queue.Queue[Optional[str]]") -> None:
+    try:
+        for line in iter(stream.readline, ""):
+            out_queue.put(line)
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+        out_queue.put(None)
 
-    STATE.setdefault("stages", {})[stage] = {
-        "status": "DONE",
-        "finished": now(),
-    }
-
-    save_checkpoint()
-
-
-# ============================================================
-# SINAIS
-# ============================================================
-
-def signal_handler(signum, frame):
-
-    global STOP_REQUESTED
-
-    STOP_REQUESTED = True
-
-    log("INTERRUPÇÃO SOLICITADA.")
-    log("A ferramenta atual não será marcada como concluída.")
-    log("A próxima execução retomará pelo checkpoint.")
-
-
-signal.signal(signal.SIGINT, signal_handler)
-signal.signal(signal.SIGTERM, signal_handler)
-
-
-# ============================================================
-# EXECUTOR
-# ============================================================
 
 def run_cmd(
-    stage,
-    tool,
-    cmd,
-    output_file=None,
-    timeout=1800,
-):
+    cfg: ReconConfig,
+    ckpt: CheckpointManager,
+    logger: Logger,
+    stage: str,
+    tool: str,
+    cmd: list[str],
+    output_file: Optional[Path] = None,
+    stdin_file: Optional[Path] = None,
+    stdin_text: Optional[str] = None,
+    timeout: int = 1800,
+    merge_stderr: bool = False,
+    stream_output: bool = True,
+    env_extra: Optional[dict[str, str]] = None,
+    cwd: Optional[Path] = None,
+    accept_nonzero: bool = False,
+) -> tuple[int, str]:
+    """
+    Non-blocking subprocess executor:
+    - Real wall-clock timeout even if child produces zero output
+    - Clean separation of stdout (data) and stderr (logs) by default
+    - Native stdin_file / stdin_text (no shell piping hacks)
+    - Thread-safe checkpointing and graceful SIGINT/SIGTERM handling
+    """
+    if STOP_EVENT.is_set():
+        return -1, ""
 
-    global STOP_REQUESTED
-
-    if is_tool_done(stage, tool):
-
-        log(
-            f"[SKIP] [{tool}] checkpoint DONE"
-        )
-
-        if output_file and Path(output_file).exists():
-
-            return Path(output_file).read_text(
-                encoding="utf-8",
-                errors="ignore",
-            )
-
-        return ""
+    if not cfg.force and ckpt.is_tool_done(stage, tool):
+        logger.log(f"[SKIP] [{stage}/{tool}] checkpoint DONE")
+        if output_file and output_file.exists():
+            return 0, output_file.read_text(encoding="utf-8", errors="ignore")
+        return 0, ""
 
     executable = cmd[0]
+    if not command_exists(executable) and not Path(executable).is_file():
+        logger.log(f"[AUSENTE] [{stage}/{tool}] executavel nao encontrado: {executable}")
+        ckpt.mark_tool(stage, tool, "FAILED", reason=f"not installed: {executable}")
+        return 127, ""
 
-    if not command_exists(executable):
-
-        log(
-            f"[AUSENTE] [{tool}] {executable}"
-        )
-
-        mark_tool_failed(
-            stage,
-            tool,
-            "tool not installed",
-        )
-
-        return ""
-
-    mark_tool_running(stage, tool)
-
-    command_string = " ".join(
-        str(x)
-        for x in cmd
+    ckpt.mark_tool(stage, tool, "RUNNING")
+    cmd_str = " ".join(str(x) for x in cmd)
+    logger.log(f"[RUN] [{stage}/{tool}] $ {cmd_str}")
+    append_text(
+        cfg.command_log,
+        f"\n[{now_str()}] [STAGE={stage}] [TOOL={tool}]\n$ {cmd_str}\n",
     )
 
-    banner(
-        f"[FERRAMENTA] {tool}\n"
-        f"[ETAPA]      {stage}\n"
-        f"[COMANDO]    {command_string}"
-    )
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
 
-    append_file(
-        COMMAND_LOG,
-        f"\n[{now()}]\n"
-        f"[STAGE] {stage}\n"
-        f"[TOOL] {tool}\n"
-        f"$ {command_string}\n",
-    )
-
+    stdin_handle = None
     try:
+        if stdin_file is not None:
+            if not stdin_file.exists() or stdin_file.stat().st_size == 0:
+                logger.log(f"[SKIP] [{stage}/{tool}] stdin vazio: {stdin_file}")
+                ckpt.mark_tool(stage, tool, "DONE", output=output_file, reason="empty stdin")
+                return 0, ""
+            stdin_handle = stdin_file.open("r", encoding="utf-8", errors="ignore")
+            stdin_arg = stdin_handle
+        elif stdin_text is not None:
+            stdin_arg = subprocess.PIPE
+        else:
+            stdin_arg = subprocess.DEVNULL
 
+        stderr_arg = subprocess.STDOUT if merge_stderr else subprocess.PIPE
         process = subprocess.Popen(
-            cmd,
+            [str(x) for x in cmd],
+            stdin=stdin_arg,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=stderr_arg,
             text=True,
+            encoding="utf-8",
             errors="ignore",
             bufsize=1,
+            env=env,
+            cwd=str(cwd) if cwd else None,
         )
 
-        output_lines = []
-
-        start_time = time.time()
-
-        while True:
-
-            if STOP_REQUESTED:
-
-                process.terminate()
-
+        if stdin_text is not None and process.stdin is not None:
+            def _writer() -> None:
                 try:
-                    process.wait(timeout=10)
+                    process.stdin.write(stdin_text)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        process.stdin.close()
+                    except OSError:
+                        pass
+            threading.Thread(target=_writer, daemon=True).start()
 
-                except subprocess.TimeoutExpired:
+        out_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        err_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        threading.Thread(target=_reader_thread, args=(process.stdout, out_q), daemon=True).start()
+        stderr_done = merge_stderr
+        if not merge_stderr and process.stderr is not None:
+            threading.Thread(target=_reader_thread, args=(process.stderr, err_q), daemon=True).start()
 
-                    process.kill()
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
+        stdout_done = False
+        start_ts = time.monotonic()
+        timed_out = False
+        interrupted = False
 
-                    process.wait()
-
-                append_file(
-                    COMMAND_LOG,
-                    "\n[INTERRUPTED]\n",
-                )
-
-                log(
-                    f"[INTERRUPT] [{tool}] "
-                    "checkpoint preservado."
-                )
-
-                return ""
-
-            if time.time() - start_time > timeout:
-
-                process.kill()
-
-                process.wait()
-
-                mark_tool_failed(
-                    stage,
-                    tool,
-                    f"timeout={timeout}s",
-                )
-
-                log(
-                    f"[TIMEOUT] [{tool}]"
-                )
-
-                return ""
-
-            line = process.stdout.readline()
-
-            if line:
-
-                line = line.rstrip()
-
-                output_lines.append(line)
-
-                print(
-                    f"[{tool}] {line}",
-                    flush=True,
-                )
-
-                continue
-
-            if process.poll() is not None:
+        while not (stdout_done and stderr_done):
+            if STOP_EVENT.is_set():
+                interrupted = True
+                break
+            if time.monotonic() - start_ts > timeout:
+                timed_out = True
                 break
 
-            time.sleep(0.05)
+            if not stdout_done:
+                try:
+                    item = out_q.get(timeout=0.1)
+                    if item is None:
+                        stdout_done = True
+                    else:
+                        clean = item.rstrip("\r\n")
+                        stdout_lines.append(clean)
+                        if stream_output and not cfg.parallel:
+                            with PRINT_LOCK:
+                                print(f"[{tool}] {clean}", flush=True)
+                except queue.Empty:
+                    pass
 
-        returncode = process.returncode
+            if not stderr_done:
+                try:
+                    while True:
+                        eitem = err_q.get_nowait()
+                        if eitem is None:
+                            stderr_done = True
+                            break
+                        stderr_lines.append(eitem.rstrip("\r\n"))
+                except queue.Empty:
+                    pass
 
-        output = "\n".join(output_lines)
+            if stdout_done and stderr_done:
+                break
 
-        append_file(
-            COMMAND_LOG,
-            output +
-            f"\n[exit={returncode}]\n",
-        )
+        if interrupted or timed_out:
+            try:
+                process.terminate()
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            if interrupted:
+                append_text(cfg.command_log, "[INTERRUPTED]\n")
+                logger.log(f"[INTERRUPT] [{stage}/{tool}] interrompido; checkpoint preservado.")
+                return -2, ""
+            ckpt.mark_tool(stage, tool, "FAILED", reason=f"timeout={timeout}s")
+            append_text(cfg.command_log, f"[TIMEOUT={timeout}s]\n")
+            logger.log(f"[TIMEOUT] [{stage}/{tool}] excedeu {timeout}s")
+            return 124, ""
 
-        if output_file:
+        rc = process.wait()
+        stdout_text = "\n".join(stdout_lines)
+        stderr_text = "\n".join(stderr_lines)
 
-            write_file(
-                output_file,
-                output +
-                ("\n" if output else ""),
-            )
+        if output_file is not None and stdout_text:
+            write_text(output_file, stdout_text + "\n")
 
-        if returncode == 0:
+        log_tail = f"[exit={rc} duration={time.monotonic() - start_ts:.1f}s]\n"
+        if stderr_text:
+            log_tail = f"--- stderr ---\n{stderr_text[:8000]}\n" + log_tail
+        append_text(cfg.command_log, log_tail)
 
-            mark_tool_done(
-                stage,
-                tool,
-                output_file,
-            )
-
-            log(
-                f"[DONE] [{tool}]"
-            )
-
+        if rc == 0 or accept_nonzero:
+            ckpt.mark_tool(stage, tool, "DONE", output=output_file)
+            logger.log(f"[DONE] [{stage}/{tool}] ({time.monotonic() - start_ts:.1f}s)")
         else:
-
-            mark_tool_failed(
-                stage,
-                tool,
-                f"exit={returncode}",
-            )
-
-            log(
-                f"[FAILED] [{tool}] exit={returncode}"
-            )
-
-        return output
+            ckpt.mark_tool(stage, tool, "FAILED", reason=f"exit={rc}")
+            logger.log(f"[FAILED] [{stage}/{tool}] exit={rc}")
+        return rc, stdout_text
 
     except Exception as exc:
-
-        mark_tool_failed(
-            stage,
-            tool,
-            str(exc),
-        )
-
-        log(
-            f"[ERRO] [{tool}] {exc}"
-        )
-
-        return ""
-
-
-# ============================================================
-# WORDLISTS
-# ============================================================
-
-def prepare_wordlist_references():
-
-    banner(
-        "[WORDLISTS] REFERÊNCIAS"
-    )
-
-    for category, sources in WORDLIST_SOURCES.items():
-
-        valid = []
-
-        for path in sources:
-
-            if path.exists():
-
-                valid.append(path)
-
-                log(
-                    f"[WORDLIST OK] {category}: {path}"
-                )
-
-            else:
-
-                log(
-                    f"[WORDLIST AUSENTE] {path}"
-                )
-
-        reference_file = (
-            DIRS["00_wordlists"] /
-            f"{category}-sources.txt"
-        )
-
-        write_file(
-            reference_file,
-            "\n".join(
-                str(path)
-                for path in valid
-            ) +
-            ("\n" if valid else ""),
-        )
-
-
-def wordlist_paths(category):
-
-    return [
-        path
-        for path in WORDLIST_SOURCES.get(
-            category,
-            [],
-        )
-        if path.exists()
-    ]
-
-
-# ============================================================
-# RELATÓRIO
-# ============================================================
-
-def init_report():
-
-    if REPORT.exists():
-        return
-
-    write_file(
-        REPORT,
-        f"""# Deep Recon Report
-
-## Target
-
-`{TARGET}`
-
-## Started
-
-`{now()}`
-
-## Pipeline
-
-Sequential reconnaissance pipeline with individual tool
-checkpoints and automatic resume.
-
-## Wordlists
-
-Wordlists are referenced from their original locations.
-
-No wordlist content is copied into the target directory.
-
-"""
-    )
-
-
-def report_section(title):
-
-    append_file(
-        REPORT,
-        f"\n\n## {title}\n\n",
-    )
-
-
-def report_line(text):
-
-    append_file(
-        REPORT,
-        text + "\n",
-    )
-
-
-# ============================================================
-# HOST NORMALIZATION
-# ============================================================
-
-def normalize_host(value):
-
-    value = value.strip().lower()
-
-    value = re.sub(
-        r"^https?://",
-        "",
-        value,
-    )
-
-    value = value.split("/")[0]
-    value = value.split(":")[0]
-    value = value.strip(".")
-
-    return value
-
-
-def valid_target_host(host):
-
-    host = normalize_host(host)
-
-    if host == TARGET:
-        return True
-
-    return host.endswith(
-        "." + TARGET
-    )
-
-
-# ============================================================
-# 01 SUBDOMÍNIOS
-# ============================================================
-
-def stage_subdomains():
-
-    stage = "01_subdomains"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "01 — SUBDOMAIN ENUMERATION"
-    )
-
-    discovered = set()
-
-    # --------------------------------------------------------
-    # SUBFINDER
-    # --------------------------------------------------------
-
-    out = run_cmd(
-        stage,
-        "subfinder",
-        [
-            "subfinder",
-            "-d",
-            TARGET,
-            "-silent",
-        ],
-        DIRS[stage] / "subfinder.txt",
-        3600,
-    )
-
-    for line in clean_lines(out):
-
-        host = normalize_host(line)
-
-        if valid_target_host(host):
-            discovered.add(host)
-
-    # --------------------------------------------------------
-    # AMASS ACTIVE
-    # --------------------------------------------------------
-
-    out = run_cmd(
-        stage,
-        "amass-active",
-        [
-            "amass",
-            "enum",
-            "-active",
-            "-d",
-            TARGET,
-        ],
-        DIRS[stage] / "amass-active.txt",
-        7200,
-    )
-
-    for line in clean_lines(out):
-
-        host = normalize_host(line)
-
-        if valid_target_host(host):
-            discovered.add(host)
-
-    # --------------------------------------------------------
-    # CHAOS
-    # --------------------------------------------------------
-
-    out = run_cmd(
-        stage,
-        "chaos-client",
-        [
-            "chaos-client",
-            "-d",
-            TARGET,
-        ],
-        DIRS[stage] / "chaos.txt",
-        3600,
-    )
-
-    for line in clean_lines(out):
-
-        host = normalize_host(line)
-
-        if valid_target_host(host):
-            discovered.add(host)
-
-    # --------------------------------------------------------
-    # ASSETFINDER
-    # --------------------------------------------------------
-
-    out = run_cmd(
-        stage,
-        "assetfinder",
-        [
-            "assetfinder",
-            "--subs-only",
-            TARGET,
-        ],
-        DIRS[stage] / "assetfinder.txt",
-        3600,
-    )
-
-    for line in clean_lines(out):
-
-        host = normalize_host(line)
-
-        if valid_target_host(host):
-            discovered.add(host)
-
-    # --------------------------------------------------------
-    # FINDOMAIN
-    # --------------------------------------------------------
-
-    out = run_cmd(
-        stage,
-        "findomain",
-        [
-            "findomain",
-            "-t",
-            TARGET,
-            "-q",
-        ],
-        DIRS[stage] / "findomain.txt",
-        3600,
-    )
-
-    for line in clean_lines(out):
-
-        host = normalize_host(line)
-
-        if valid_target_host(host):
-            discovered.add(host)
-
-    # --------------------------------------------------------
-    # SUBLIST3R
-    # --------------------------------------------------------
-
-    sublist_output = (
-        DIRS[stage] /
-        "sublist3r.txt"
-    )
-
-    run_cmd(
-        stage,
-        "sublist3r",
-        [
-            "sublist3r",
-            "-d",
-            TARGET,
-            "-o",
-            str(sublist_output),
-        ],
-        None,
-        3600,
-    )
-
-    for line in read_lines(sublist_output):
-
-        host = normalize_host(line)
-
-        if valid_target_host(host):
-            discovered.add(host)
-
-    # --------------------------------------------------------
-    # SEED PARA DNSGEN
-    # --------------------------------------------------------
-
-    seed_file = (
-        DIRS[stage] /
-        "dnsgen-input.txt"
-    )
-
-    save_unique(
-        discovered,
-        seed_file,
-    )
-
-    # --------------------------------------------------------
-    # DNSGEN
-    # --------------------------------------------------------
-
-    if discovered:
-
-        out = run_cmd(
-            stage,
-            "dnsgen",
-            [
-                "dnsgen",
-                str(seed_file),
-            ],
-            DIRS[stage] /
-            "dnsgen-generated.txt",
-            3600,
-        )
-
-        for line in clean_lines(out):
-
-            host = normalize_host(line)
-
-            if valid_target_host(host):
-                discovered.add(host)
-
-    # --------------------------------------------------------
-    # ANEW
-    #
-    # IMPORTANTE:
-    # fornecemos stdin explicitamente.
-    # O anew não fica esperando input do terminal.
-    # --------------------------------------------------------
-
-    if command_exists("anew"):
-
-        anew_key = tool_key(
-            stage,
-            "anew",
-        )
-
-        if not is_tool_done(stage, "anew"):
-
-            mark_tool_running(
-                stage,
-                "anew",
-            )
-
-            banner(
-                "[FERRAMENTA] anew\n"
-                "[ETAPA]      01_subdomains\n"
-                "[FUNÇÃO]     deduplicação incremental"
-            )
-
+        ckpt.mark_tool(stage, tool, "FAILED", reason=str(exc))
+        logger.log(f"[ERRO] [{stage}/{tool}] {exc}")
+        return 1, ""
+    finally:
+        if stdin_handle is not None:
             try:
-
-                process = subprocess.run(
-                    [
-                        "anew",
-                        str(
-                            DIRS[stage] /
-                            "all-subdomains.txt"
-                        ),
-                    ],
-                    input="\n".join(
-                        sorted(discovered)
-                    ) +
-                    (
-                        "\n"
-                        if discovered
-                        else ""
-                    ),
-                    capture_output=True,
-                    text=True,
-                    errors="ignore",
-                    timeout=3600,
-                )
-
-                output = process.stdout
-
-                if process.returncode == 0:
-
-                    # anew pode retornar apenas entradas novas.
-                    # O arquivo final continua sendo consolidado
-                    # pelo próprio ReconBot.
-                    save_unique(
-                        discovered,
-                        DIRS[stage] /
-                        "all-subdomains.txt",
-                    )
-
-                    mark_tool_done(
-                        stage,
-                        "anew",
-                        DIRS[stage] /
-                        "all-subdomains.txt",
-                    )
-
-                    log(
-                        "[DONE] [anew]"
-                    )
-
-                else:
-
-                    mark_tool_failed(
-                        stage,
-                        "anew",
-                        f"exit={process.returncode}",
-                    )
-
-                    log(
-                        f"[FAILED] [anew] "
-                        f"exit={process.returncode}"
-                    )
-
-            except Exception as exc:
-
-                mark_tool_failed(
-                    stage,
-                    "anew",
-                    str(exc),
-                )
-
-                log(
-                    f"[ERRO] [anew] {exc}"
-                )
-
-    # --------------------------------------------------------
-    # CONSOLIDAÇÃO
-    # --------------------------------------------------------
-
-    normalized = set()
-
-    for host in discovered:
-
-        host = normalize_host(host)
-
-        if valid_target_host(host):
-            normalized.add(host)
-
-    subdomain_file = (
-        DIRS[stage] /
-        "all-subdomains.txt"
-    )
-
-    save_unique(
-        normalized,
-        subdomain_file,
-    )
-
-    report_section(
-        "01 — Subdomain Enumeration"
-    )
-
-    report_line(
-        f"**Candidates discovered:** `{len(normalized)}`"
-    )
-
-    mark_stage_done(stage)
+                stdin_handle.close()
+            except OSError:
+                pass
 
 
 # ============================================================
-# 02 DNS
+# AUTO-INSTALADOR E ATUALIZADOR DE DEPENDENCIAS
 # ============================================================
 
-def stage_dns():
 
-    stage = "02_dns"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "02 — DNS RESOLUTION"
-    )
-
-    subdomains = read_lines(
-        DIRS["01_subdomains"] /
-        "all-subdomains.txt"
-    )
-
-    if not subdomains:
-
-        log(
-            "[DNS] Nenhum domínio disponível."
-        )
-
-        mark_stage_done(stage)
-
-        return
-
-    input_file = (
-        DIRS[stage] /
-        "hosts.txt"
-    )
-
-    save_unique(
-        subdomains,
-        input_file,
-    )
-
-    # --------------------------------------------------------
-    # DNSX
-    # --------------------------------------------------------
-
-    run_cmd(
-        stage,
-        "dnsx",
-        [
-            "dnsx",
-            "-l",
-            str(input_file),
-            "-a",
-            "-aaaa",
-            "-cname",
-            "-resp",
-            "-silent",
-        ],
-        DIRS[stage] /
-        "dnsx.txt",
-        7200,
-    )
-
-    # --------------------------------------------------------
-    # SHUFFLEDNS
-    # --------------------------------------------------------
-
-    dns_lists = wordlist_paths("dns")
-
-    if dns_lists and command_exists("shuffledns"):
-
-        selected = max(
-            dns_lists,
-            key=lambda p: p.stat().st_size,
-        )
-
-        run_cmd(
-            stage,
-            "shuffledns",
-            [
-                "shuffledns",
-                "-d",
-                TARGET,
-                "-w",
-                str(selected),
-                "-silent",
-            ],
-            DIRS[stage] /
-            "shuffledns.txt",
-            7200,
-        )
-
-    # --------------------------------------------------------
-    # MASSDNS
-    # --------------------------------------------------------
-
-    massdns_resolver = Path(
-        "/usr/share/wordlists/dns.txt"
-    )
-
-    if (
-        command_exists("massdns")
-        and massdns_resolver.exists()
-    ):
-
-        run_cmd(
-            stage,
-            "massdns",
-            [
-                "massdns",
-                "-r",
-                str(massdns_resolver),
-                "-t",
-                "A",
-                "-o",
-                "S",
-                str(input_file),
-            ],
-            DIRS[stage] /
-            "massdns.txt",
-            7200,
-        )
-
-    # --------------------------------------------------------
-    # PUREDNS
-    # --------------------------------------------------------
-
-    if command_exists("puredns"):
-
-        run_cmd(
-            stage,
-            "puredns",
-            [
-                "puredns",
-                "resolve",
-                str(input_file),
-                "--resolvers",
-                str(massdns_resolver),
-            ],
-            DIRS[stage] /
-            "puredns.txt",
-            7200,
-        )
-
-    # --------------------------------------------------------
-    # EXTRAÇÃO DE IP
-    # --------------------------------------------------------
-
-    ips = set()
-
-    source_files = [
-        DIRS[stage] / "dnsx.txt",
-        DIRS[stage] / "shuffledns.txt",
-        DIRS[stage] / "massdns.txt",
-        DIRS[stage] / "puredns.txt",
-    ]
-
-    for result_file in source_files:
-
-        for line in read_lines(result_file):
-
-            found = re.findall(
-                r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
-                line,
-            )
-
-            ips.update(found)
-
-    save_unique(
-        ips,
-        DIRS["03_ips"] /
-        "ipv4.txt",
-    )
-
-    report_section(
-        "02 — DNS Resolution"
-    )
-
-    report_line(
-        f"**Resolved IPv4 addresses:** `{len(ips)}`"
-    )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 03 IP
-# ============================================================
-
-def stage_ips():
-
-    stage = "03_ips"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "03 — IP CONSOLIDATION"
-    )
-
-    ips = read_lines(
-        DIRS[stage] /
-        "ipv4.txt"
-    )
-
-    save_unique(
-        ips,
-        DIRS[stage] /
-        "all-ips.txt",
-    )
-
-    report_section(
-        "03 — IP Enumeration"
-    )
-
-    report_line(
-        f"**IPv4:** `{len(ips)}`"
-    )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 04 PORTAS
-# ============================================================
-
-def stage_ports():
-
-    stage = "04_ports"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "04 — PORT ENUMERATION"
-    )
-
-    # IMPORTANTE:
-    # Não usamos mais todos os subdomínios cegamente.
-    # Primeiro usamos os hosts vivos identificados pelo httpx.
-    # Para a primeira descoberta de portas, usamos apenas
-    # os hosts resolvidos pelo DNS.
-
-    dns_hosts = read_lines(
-        DIRS["02_dns"] /
-        "hosts.txt"
-    )
-
-    ips = read_lines(
-        DIRS["03_ips"] /
-        "ipv4.txt"
-    )
-
-    if dns_hosts and command_exists("naabu"):
-
-        targets = (
-            DIRS[stage] /
-            "dns-resolved-targets.txt"
-        )
-
-        save_unique(
-            dns_hosts,
-            targets,
-        )
-
-        run_cmd(
-            stage,
-            "naabu",
-            [
-                "naabu",
-                "-list",
-                str(targets),
-                "-top-ports",
-                "1000",
-                "-silent",
-            ],
-            DIRS[stage] /
-            "naabu-top1000.txt",
-            7200,
-        )
-
-    if ips and command_exists("nmap"):
-
-        ip_file = (
-            DIRS[stage] /
-            "ips.txt"
-        )
-
-        save_unique(
-            ips,
-            ip_file,
-        )
-
-        run_cmd(
-            stage,
-            "nmap",
-            [
-                "nmap",
-                "-sV",
-                "--open",
-                "-T3",
-                "-iL",
-                str(ip_file),
-            ],
-            DIRS[stage] /
-            "nmap-services.txt",
-            7200,
-        )
-
-    if ips and command_exists("masscan"):
-
-        ip_file = (
-            DIRS[stage] /
-            "masscan-ips.txt"
-        )
-
-        save_unique(
-            ips,
-            ip_file,
-        )
-
-        run_cmd(
-            stage,
-            "masscan",
-            [
-                "masscan",
-                "-iL",
-                str(ip_file),
-                "--top-ports",
-                "1000",
-                "--rate",
-                "1000",
-            ],
-            DIRS[stage] /
-            "masscan.txt",
-            7200,
-        )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 05 SERVIÇOS
-# ============================================================
-
-def stage_services():
-
-    stage = "05_services"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "05 — SERVICE / BANNER ENUMERATION"
-    )
-
-    ips = read_lines(
-        DIRS["03_ips"] /
-        "ipv4.txt"
-    )
-
-    hosts = read_lines(
-        DIRS["02_dns"] /
-        "hosts.txt"
-    )
-
-    if ips and command_exists("nmap"):
-
-        ip_file = (
-            DIRS[stage] /
-            "ips.txt"
-        )
-
-        save_unique(
-            ips,
-            ip_file,
-        )
-
-        run_cmd(
-            stage,
-            "nmap-service-detection",
-            [
-                "nmap",
-                "-sV",
-                "-sC",
-                "--open",
-                "-T3",
-                "-iL",
-                str(ip_file),
-            ],
-            DIRS[stage] /
-            "nmap-service-detection.txt",
-            7200,
-        )
-
-    if hosts and command_exists("tlsx"):
-
-        host_file = (
-            DIRS[stage] /
-            "hosts.txt"
-        )
-
-        save_unique(
-            hosts,
-            host_file,
-        )
-
-        run_cmd(
-            stage,
-            "tlsx",
-            [
-                "tlsx",
-                "-l",
-                str(host_file),
-                "-silent",
-            ],
-            DIRS[stage] /
-            "tls.txt",
-            3600,
-        )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 06 HTTP
-# ============================================================
-
-def stage_http():
-
-    stage = "06_http"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "06 — LIVE HTTP HOST DISCOVERY"
-    )
-
-    hosts = read_lines(
-        DIRS["02_dns"] /
-        "hosts.txt"
-    )
-
-    if not hosts:
-
-        log(
-            "[HTTP] Nenhum host DNS disponível."
-        )
-
-        mark_stage_done(stage)
-
-        return
-
-    hosts_file = (
-        DIRS[stage] /
-        "hosts.txt"
-    )
-
-    save_unique(
-        hosts,
-        hosts_file,
-    )
-
-    if command_exists("httpx"):
-
-        run_cmd(
-            stage,
-            "httpx",
-            [
-                "httpx",
-                "-l",
-                str(hosts_file),
-                "-silent",
-                "-status-code",
-                "-title",
-                "-tech-detect",
-                "-web-server",
-                "-content-length",
-                "-follow-redirects",
-            ],
-            DIRS[stage] /
-            "httpx.txt",
-            7200,
-        )
-
-    # --------------------------------------------------------
-    # Extrair SOMENTE hosts HTTP realmente observados
-    # --------------------------------------------------------
-
-    live_urls = set()
-    live_hosts = set()
-
-    httpx_file = (
-        DIRS[stage] /
-        "httpx.txt"
-    )
-
-    for line in read_lines(httpx_file):
-
-        match = re.match(
-            r"(https?://[^\s]+)",
-            line,
-        )
-
-        if not match:
-            continue
-
-        url = match.group(1)
-
-        live_urls.add(url)
-
-        host_match = re.match(
-            r"https?://([^/:]+)",
-            url,
-        )
-
-        if host_match:
-
-            live_hosts.add(
-                normalize_host(
-                    host_match.group(1)
-                )
-            )
-
-    save_unique(
-        live_hosts,
-        DIRS[stage] /
-        "live-hosts.txt",
-    )
-
-    save_unique(
-        live_urls,
-        DIRS[stage] /
-        "live-urls.txt",
-    )
-
-    report_section(
-        "06 — HTTP"
-    )
-
-    report_line(
-        f"**Live HTTP hosts:** `{len(live_hosts)}`"
-    )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 07 TECNOLOGIAS
-# ============================================================
-
-def stage_technologies():
-
-    stage = "07_technologies"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "07 — TECHNOLOGY FINGERPRINTING"
-    )
-
-    hosts = read_lines(
-        DIRS["06_http"] /
-        "live-hosts.txt"
-    )
-
-    if command_exists("whatweb"):
-
-        for host in hosts:
-
-            if STOP_REQUESTED:
-                return
-
-            safe = safe_name(host)
-
-            run_cmd(
-                stage,
-                f"whatweb-{safe}",
-                [
-                    "whatweb",
-                    "-a",
-                    "1",
-                    f"https://{host}",
-                ],
-                DIRS[stage] /
-                f"{safe}.txt",
-                300,
-            )
-
-    if hosts and command_exists("wafw00f"):
-
-        host_file = (
-            DIRS[stage] /
-            "hosts.txt"
-        )
-
-        save_unique(
-            [
-                f"https://{host}"
-                for host in hosts
-            ],
-            host_file,
-        )
-
-        run_cmd(
-            stage,
-            "wafw00f",
-            [
-                "wafw00f",
-                "-i",
-                str(host_file),
-            ],
-            DIRS[stage] /
-            "wafw00f.txt",
-            3600,
-        )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 08 URLS
-# ============================================================
-
-def stage_urls():
-
-    stage = "08_urls"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "08 — URL DISCOVERY"
-    )
-
-    live_urls = read_lines(
-        DIRS["06_http"] /
-        "live-urls.txt"
-    )
-
-    live_hosts = read_lines(
-        DIRS["06_http"] /
-        "live-hosts.txt"
-    )
-
-    hosts_file = (
-        DIRS[stage] /
-        "live-hosts.txt"
-    )
-
-    save_unique(
-        live_hosts,
-        hosts_file,
-    )
-
-    urls = set(live_urls)
-
-    # --------------------------------------------------------
-    # KATANA
-    # --------------------------------------------------------
-
-    if live_hosts:
-
-        out = run_cmd(
-            stage,
-            "katana",
-            [
-                "katana",
-                "-list",
-                str(hosts_file),
-                "-silent",
-                "-d",
-                "3",
-                "-jc",
-            ],
-            DIRS[stage] /
-            "katana.txt",
-            7200,
-        )
-
-        for line in clean_lines(out):
-
-            if line.startswith("http"):
-                urls.add(line)
-
-    # --------------------------------------------------------
-    # URLFINDER
-    # --------------------------------------------------------
-
-    if live_hosts:
-
-        out = run_cmd(
-            stage,
-            "urlfinder",
-            [
-                "urlfinder",
-                "-list",
-                str(hosts_file),
-                "-silent",
-            ],
-            DIRS[stage] /
-            "urlfinder.txt",
-            7200,
-        )
-
-        for line in clean_lines(out):
-
-            if line.startswith("http"):
-                urls.add(line)
-
-    # --------------------------------------------------------
-    # WAYBACKURLS
-    # --------------------------------------------------------
-
-    if live_hosts:
-
-        out = run_cmd(
-            stage,
-            "waybackurls",
-            [
-                "bash",
-                "-c",
-                (
-                    "cat " +
-                    str(hosts_file) +
-                    " | waybackurls"
-                ),
-            ],
-            DIRS[stage] /
-            "waybackurls.txt",
-            7200,
-        )
-
-        for line in clean_lines(out):
-
-            if line.startswith("http"):
-                urls.add(line)
-
-    # --------------------------------------------------------
-    # GAU
-    # --------------------------------------------------------
-
-    out = run_cmd(
-        stage,
-        "gau",
-        [
-            "gau",
-            TARGET,
-        ],
-        DIRS[stage] /
-        "gau.txt",
-        7200,
-    )
-
-    for line in clean_lines(out):
-
-        if line.startswith("http"):
-            urls.add(line)
-
-    # --------------------------------------------------------
-    # HAKRAWLER
-    # --------------------------------------------------------
-
-    if live_hosts:
-
-        out = run_cmd(
-            stage,
-            "hakrawler",
-            [
-                "bash",
-                "-c",
-                (
-                    "cat " +
-                    str(hosts_file) +
-                    " | hakrawler"
-                ),
-            ],
-            DIRS[stage] /
-            "hakrawler.txt",
-            7200,
-        )
-
-        for line in clean_lines(out):
-
-            match = re.search(
-                r"https?://[^\s]+",
-                line,
-            )
-
-            if match:
-                urls.add(match.group(0))
-
-    # --------------------------------------------------------
-    # GOSPIDER
-    # --------------------------------------------------------
-
-    if live_hosts:
-
-        out = run_cmd(
-            stage,
-            "gospider",
-            [
-                "gospider",
-                "-S",
-                str(hosts_file),
-                "-c",
-                str(THREADS),
-                "-t",
-                str(THREADS),
-                "--quiet",
-            ],
-            DIRS[stage] /
-            "gospider.txt",
-            7200,
-        )
-
-        for line in clean_lines(out):
-
-            match = re.search(
-                r"https?://[^\s]+",
-                line,
-            )
-
-            if match:
-                urls.add(match.group(0))
-
-    # --------------------------------------------------------
-    # FINAL
-    # --------------------------------------------------------
-
-    save_unique(
-        urls,
-        DIRS[stage] /
-        "all-urls.txt",
-    )
-
-    report_section(
-        "08 — URL Discovery"
-    )
-
-    report_line(
-        f"**URLs:** `{len(urls)}`"
-    )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 09 ENDPOINTS
-# ============================================================
-
-def stage_endpoints():
-
-    stage = "09_endpoints"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "09 — ENDPOINT EXTRACTION"
-    )
-
-    urls = read_lines(
-        DIRS["08_urls"] /
-        "all-urls.txt"
-    )
-
-    endpoints = set()
-    api_candidates = set()
-
-    for url in urls:
-
-        match = re.match(
-            r"^https?://[^/]+(/.*)?$",
-            url,
-        )
-
-        if match and match.group(1):
-
-            path = match.group(1)
-
-            if path not in ("", "/"):
-                endpoints.add(path)
-
-        lower = url.lower()
-
-        if any(
-            marker in lower
-            for marker in (
-                "/api/",
-                "/api",
-                "/graphql",
-                "/swagger",
-                "/openapi",
-                ".json",
-                ".xml",
-                ".yaml",
-                ".yml",
-            )
-        ):
-
-            api_candidates.add(url)
-
-    save_unique(
-        endpoints,
-        DIRS[stage] /
-        "endpoints.txt",
-    )
-
-    save_unique(
-        api_candidates,
-        DIRS[stage] /
-        "api-candidates.txt",
-    )
-
-    report_section(
-        "09 — Endpoints"
-    )
-
-    report_line(
-        f"**Endpoints:** `{len(endpoints)}`"
-    )
-
-    report_line(
-        f"**API candidates:** `{len(api_candidates)}`"
-    )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 10 FILES / .GIT / .ENV
-# ============================================================
-
-def stage_files():
-
-    stage = "10_files"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "10 — FILE / CONFIGURATION DISCOVERY"
-    )
-
-    live_hosts = read_lines(
-        DIRS["06_http"] /
-        "live-hosts.txt"
-    )
-
-    urls = read_lines(
-        DIRS["08_urls"] /
-        "all-urls.txt"
-    )
-
-    interesting = set()
-
-    extensions = (
-        ".js",
-        ".json",
-        ".xml",
-        ".yaml",
-        ".yml",
-        ".txt",
-        ".csv",
-        ".pdf",
-        ".zip",
-        ".tar",
-        ".gz",
-        ".tgz",
-        ".bak",
-        ".old",
-        ".backup",
-        ".conf",
-        ".config",
-        ".env",
-        ".map",
-        ".sql",
-        ".log",
-        ".ini",
-        ".toml",
-    )
-
-    for url in urls:
-
-        clean = url.lower().split("?")[0]
-
-        if any(
-            clean.endswith(ext)
-            for ext in extensions
-        ):
-
-            interesting.add(url)
-
-    save_unique(
-        interesting,
-        DIRS[stage] /
-        "interesting-files.txt",
-    )
-
-    # --------------------------------------------------------
-    # .GIT / .ENV CANDIDATES
-    # --------------------------------------------------------
-
-    git_paths = [
-        ".git",
-        ".git/",
-        ".git/HEAD",
-        ".git/config",
-        ".git/index",
-        ".git/logs/HEAD",
-        ".git/description",
-        ".gitignore",
-    ]
-
-    env_paths = [
-        ".env",
-        ".env/",
-        ".env.local",
-        ".env.production",
-        ".env.development",
-        ".env.staging",
-        ".env.test",
-        ".env.backup",
-        ".env.bak",
-        ".env.old",
-        ".env.save",
-        ".env.example",
-        ".env.sample",
-    ]
-
-    git_urls = set()
-    env_urls = set()
-
-    for host in live_hosts:
-
-        for path in git_paths:
-
-            git_urls.add(
-                f"https://{host}/{path}"
-            )
-
-        for path in env_paths:
-
-            env_urls.add(
-                f"https://{host}/{path}"
-            )
-
-    git_file = (
-        DIRS[stage] /
-        "git-candidates.txt"
-    )
-
-    env_file = (
-        DIRS[stage] /
-        "env-candidates.txt"
-    )
-
-    save_unique(
-        git_urls,
-        git_file,
-    )
-
-    save_unique(
-        env_urls,
-        env_file,
-    )
-
-    # --------------------------------------------------------
-    # FFUF FILE DISCOVERY
-    # --------------------------------------------------------
-
-    file_lists = wordlist_paths("files")
-
-    if (
-        file_lists
-        and command_exists("ffuf")
-        and live_hosts
-    ):
-
-        for host_index, host in enumerate(
-            live_hosts,
-            start=1,
-        ):
-
-            for wl_index, wordlist in enumerate(
-                file_lists,
-                start=1,
-            ):
-
-                run_cmd(
-                    stage,
-                    f"ffuf-files-{host_index}-{wl_index}",
-                    [
-                        "ffuf",
-                        "-u",
-                        f"https://{host}/FUZZ",
-                        "-w",
-                        str(wordlist),
-                        "-mc",
-                        "200,204,301,302,307,308,401,403",
-                        "-t",
-                        str(THREADS),
-                        "-of",
-                        "json",
-                        "-o",
-                        str(
-                            DIRS[stage] /
-                            f"ffuf-files-{host_index}-{wl_index}.json"
-                        ),
-                        "-s",
-                    ],
-                    None,
-                    7200,
-                )
-
-    report_section(
-        "10 — File / Configuration Discovery"
-    )
-
-    report_line(
-        f"**Interesting observed URLs:** `{len(interesting)}`"
-    )
-
-    report_line(
-        f"**Git candidates:** `{len(git_urls)}`"
-    )
-
-    report_line(
-        f"**Environment candidates:** `{len(env_urls)}`"
-    )
-
-    report_line(
-        "Explicit candidate coverage includes `.git`, "
-        "`.git/config`, `.git/HEAD`, `.gitignore`, `.env`, "
-        "environment variants, backups and source maps."
-    )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# HTTP TARGETS
-# ============================================================
-
-def extract_http_targets():
-
-    result = set()
-
-    live_urls = read_lines(
-        DIRS["06_http"] /
-        "live-urls.txt"
-    )
-
-    for url in live_urls:
-
-        match = re.match(
-            r"https?://[^/\s]+",
-            url,
-        )
-
-        if match:
-            result.add(
-                match.group(0)
-            )
-
-    if not result:
-
-        hosts = read_lines(
-            DIRS["06_http"] /
-            "live-hosts.txt"
-        )
-
-        for host in hosts:
-
-            result.add(
-                f"https://{host}"
-            )
-
-    return sorted(result)
-
-
-# ============================================================
-# 11 DIRECTORIES
-# ============================================================
-
-def stage_directories():
-
-    stage = "11_directories"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "11 — DIRECTORY / FILE ENUMERATION"
-    )
-
-    targets = extract_http_targets()
-
-    web_lists = wordlist_paths("web")
-
-    if not targets:
-
-        log(
-            "[DIRECTORIES] Nenhum host HTTP vivo."
-        )
-
-        mark_stage_done(stage)
-
-        return
-
-    if not web_lists:
-
-        log(
-            "[DIRECTORIES] Nenhuma wordlist web."
-        )
-
-        mark_stage_done(stage)
-
-        return
-
-    for target_index, base in enumerate(
-        targets,
-        start=1,
-    ):
-
-        if STOP_REQUESTED:
-            return
-
-        safe = safe_name(base)
-
-        # ----------------------------------------------------
-        # FFUF
-        # ----------------------------------------------------
-
-        if command_exists("ffuf"):
-
-            for wl_index, wordlist in enumerate(
-                web_lists,
-                start=1,
-            ):
-
-                run_cmd(
-                    stage,
-                    f"ffuf-{target_index}-{wl_index}",
-                    [
-                        "ffuf",
-                        "-u",
-                        f"{base}/FUZZ",
-                        "-w",
-                        str(wordlist),
-                        "-mc",
-                        "200,204,301,302,307,308,401,403",
-                        "-t",
-                        str(THREADS),
-                        "-of",
-                        "json",
-                        "-o",
-                        str(
-                            DIRS[stage] /
-                            f"ffuf_{safe}_{wl_index}.json"
-                        ),
-                        "-s",
-                    ],
-                    None,
-                    7200,
-                )
-
-        # ----------------------------------------------------
-        # FERoxbuster
-        # ----------------------------------------------------
-
-        if command_exists("feroxbuster"):
-
-            for wl_index, wordlist in enumerate(
-                web_lists,
-                start=1,
-            ):
-
-                run_cmd(
-                    stage,
-                    f"ferox-{target_index}-{wl_index}",
-                    [
-                        "feroxbuster",
-                        "-u",
-                        base,
-                        "-w",
-                        str(wordlist),
-                        "-t",
-                        str(THREADS),
-                        "--silent",
-                        "-o",
-                        str(
-                            DIRS[stage] /
-                            f"ferox_{safe}_{wl_index}.txt"
-                        ),
-                    ],
-                    None,
-                    7200,
-                )
-
-        # ----------------------------------------------------
-        # GOBUSTER
-        # ----------------------------------------------------
-
-        if command_exists("gobuster"):
-
-            for wl_index, wordlist in enumerate(
-                web_lists,
-                start=1,
-            ):
-
-                run_cmd(
-                    stage,
-                    f"gobuster-{target_index}-{wl_index}",
-                    [
-                        "gobuster",
-                        "dir",
-                        "-u",
-                        base,
-                        "-w",
-                        str(wordlist),
-                        "-t",
-                        str(THREADS),
-                        "-o",
-                        str(
-                            DIRS[stage] /
-                            f"gobuster_{safe}_{wl_index}.txt"
-                        ),
-                        "--no-error",
-                    ],
-                    None,
-                    7200,
-                )
-
-        # ----------------------------------------------------
-        # DIRSEARCH
-        # ----------------------------------------------------
-
-        if command_exists("dirsearch"):
-
-            for wl_index, wordlist in enumerate(
-                web_lists,
-                start=1,
-            ):
-
-                run_cmd(
-                    stage,
-                    f"dirsearch-{target_index}-{wl_index}",
-                    [
-                        "dirsearch",
-                        "-u",
-                        base,
-                        "-w",
-                        str(wordlist),
-                        "--format",
-                        "plain",
-                        "--output",
-                        str(
-                            DIRS[stage] /
-                            f"dirsearch_{safe}_{wl_index}.txt"
-                        ),
-                        "--skip-on-status",
-                        "429",
-                    ],
-                    None,
-                    7200,
-                )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 12 VULNERABILIDADES
-# ============================================================
-
-def stage_vulnerabilities():
-
-    stage = "12_vulnerabilities"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "12 — VULNERABILITY / EXPOSURE DISCOVERY"
-    )
-
-    targets = extract_http_targets()
-
-    targets_file = (
-        DIRS[stage] /
-        "http-targets.txt"
-    )
-
-    save_unique(
-        targets,
-        targets_file,
-    )
-
-    # --------------------------------------------------------
-    # NUCLEI
-    # --------------------------------------------------------
-
-    if targets and command_exists("nuclei"):
-
-        run_cmd(
-            stage,
-            "nuclei",
-            [
-                "nuclei",
-                "-l",
-                str(targets_file),
-                "-silent",
-                "-severity",
-                "info,low,medium,high,critical",
-                "-o",
-                str(
-                    DIRS[stage] /
-                    "nuclei.txt"
-                ),
-            ],
-            None,
-            14400,
-        )
-
-    # --------------------------------------------------------
-    # DALFOX
-    # --------------------------------------------------------
-
-    urls_file = (
-        DIRS["08_urls"] /
-        "all-urls.txt"
-    )
-
-    if (
-        command_exists("dalfox")
-        and urls_file.exists()
-        and urls_file.stat().st_size > 0
-    ):
-
-        run_cmd(
-            stage,
-            "dalfox",
-            [
-                "dalfox",
-                "file",
-                str(urls_file),
-                "--silence",
-                "--output",
-                str(
-                    DIRS[stage] /
-                    "dalfox.txt"
-                ),
-            ],
-            None,
-            14400,
-        )
-
-    # --------------------------------------------------------
-    # NIKTO
-    # --------------------------------------------------------
-
-    if command_exists("nikto"):
-
-        nikto_dir = (
-            DIRS[stage] /
-            "nikto"
-        )
-
-        nikto_dir.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        for index, target in enumerate(
-            targets,
-            start=1,
-        ):
-
-            if STOP_REQUESTED:
-                return
-
-            safe = safe_name(target)
-
-            run_cmd(
-                stage,
-                f"nikto-{index}",
-                [
-                    "nikto",
-                    "-h",
-                    target,
-                ],
-                nikto_dir /
-                f"{safe}.txt",
-                3600,
-            )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# 13 CONSOLIDAÇÃO
-# ============================================================
-
-def stage_consolidation():
-
-    stage = "13_consolidation"
-
-    if stage_done(stage):
-
-        log(
-            f"[SKIP] {stage} já concluída"
-        )
-
-        return
-
-    banner(
-        "13 — CONSOLIDATION / REPORT"
-    )
-
-    counts = {
-        "subdomains": len(
-            read_lines(
-                DIRS["01_subdomains"] /
-                "all-subdomains.txt"
-            )
-        ),
-        "resolved_hosts": len(
-            read_lines(
-                DIRS["02_dns"] /
-                "hosts.txt"
-            )
-        ),
-        "ipv4": len(
-            read_lines(
-                DIRS["03_ips"] /
-                "ipv4.txt"
-            )
-        ),
-        "live_http_hosts": len(
-            read_lines(
-                DIRS["06_http"] /
-                "live-hosts.txt"
-            )
-        ),
-        "urls": len(
-            read_lines(
-                DIRS["08_urls"] /
-                "all-urls.txt"
-            )
-        ),
-        "endpoints": len(
-            read_lines(
-                DIRS["09_endpoints"] /
-                "endpoints.txt"
-            )
-        ),
-        "api_candidates": len(
-            read_lines(
-                DIRS["09_endpoints"] /
-                "api-candidates.txt"
-            )
-        ),
-        "interesting_files": len(
-            read_lines(
-                DIRS["10_files"] /
-                "interesting-files.txt"
-            )
-        ),
-        "git_candidates": len(
-            read_lines(
-                DIRS["10_files"] /
-                "git-candidates.txt"
-            )
-        ),
-        "env_candidates": len(
-            read_lines(
-                DIRS["10_files"] /
-                "env-candidates.txt"
-            )
-        ),
+class ToolInstaller:
+    """Installs and updates all external binaries, runtimes, pipx CLIs, repos, and resolvers."""
+
+    PD_MODULES = {
+        "subfinder": "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
+        "dnsx": "github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
+        "httpx": "github.com/projectdiscovery/httpx/cmd/httpx@latest",
+        "naabu": "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
+        "nuclei": "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+        "katana": "github.com/projectdiscovery/katana/cmd/katana@latest",
+        "asnmap": "github.com/projectdiscovery/asnmap/cmd/asnmap@latest",
+        "mapcidr": "github.com/projectdiscovery/mapcidr/cmd/mapcidr@latest",
+        "alterx": "github.com/projectdiscovery/alterx/cmd/alterx@latest",
+        "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@latest",
+        "cdncheck": "github.com/projectdiscovery/cdncheck/cmd/cdncheck@latest",
+        "urlfinder": "github.com/projectdiscovery/urlfinder/cmd/urlfinder@latest",
+        "chaos": "github.com/projectdiscovery/chaos-client/cmd/chaos@latest",
     }
 
-    report_section(
-        "13 — Consolidated Summary"
-    )
-
-    report_line(
-        "| Category | Count |"
-    )
-
-    report_line(
-        "|---|---:|"
-    )
-
-    for key, value in counts.items():
-
-        report_line(
-            f"| {key.replace('_', ' ').title()} | {value} |"
-        )
-
-    report_line(
-        "\n### Evidence Directories"
-    )
-
-    for key, path in DIRS.items():
-
-        report_line(
-            f"- `{key}` → `{path}`"
-        )
-
-    report_line(
-        f"\n### Finished\n\n`{now()}`"
-    )
-
-    mark_stage_done(stage)
-
-
-# ============================================================
-# STATUS
-# ============================================================
-
-def tool_status():
-
-    tools = [
-        "subfinder",
-        "amass",
-        "chaos-client",
-        "dnsgen",
-        "dnsx",
-        "shuffledns",
-        "massdns",
-        "puredns",
-        "assetfinder",
-        "findomain",
-        "sublist3r",
-        "anew",
-
-        "httpx",
-        "naabu",
-        "nmap",
-        "masscan",
-        "tlsx",
-
-        "katana",
-        "urlfinder",
-        "waybackurls",
-        "gau",
-        "hakrawler",
-        "gospider",
-
-        "ffuf",
-        "feroxbuster",
-        "gobuster",
-        "dirsearch",
-
-        "whatweb",
-        "wafw00f",
-        "nikto",
-
-        "nuclei",
-        "dalfox",
-        "uncover",
-
-        "jq",
+    GO_TOOLS: list[tuple[str, str, Optional[str]]] = [
+        ("amass", "github.com/owasp-amass/amass/v5/cmd/amass@main", "0"),
+        ("assetfinder", "github.com/tomnomnom/assetfinder@latest", None),
+        ("anew", "github.com/tomnomnom/anew@latest", None),
+        ("fff", "github.com/tomnomnom/fff@latest", None),
+        ("gf", "github.com/tomnomnom/gf@latest", None),
+        ("qsreplace", "github.com/tomnomnom/qsreplace@latest", None),
+        ("unfurl", "github.com/tomnomnom/unfurl@latest", None),
+        ("waybackurls", "github.com/tomnomnom/waybackurls@latest", None),
+        ("gau", "github.com/lc/gau/v2/cmd/gau@latest", None),
+        ("gospider", "github.com/jaeles-project/gospider@latest", None),
+        ("hakrevdns", "github.com/hakluke/hakrevdns@latest", None),
+        ("hakrawler", "github.com/hakluke/hakrawler@latest", None),
+        ("puredns", "github.com/d3mondev/puredns/v2@latest", None),
+        ("subjs", "github.com/lc/subjs@latest", None),
+        ("subzy", "github.com/PentestPad/subzy@latest", None),
+        ("gowitness", "github.com/sensepost/gowitness@latest", None),
+        ("ffuf", "github.com/ffuf/ffuf/v2@latest", None),
+        ("jsluice", "github.com/BishopFox/jsluice/cmd/jsluice@latest", None),
+        ("mantra", "github.com/Brosck/mantra@latest", None),
+        ("gitleaks", "github.com/gitleaks/gitleaks/v8@latest", None),
+        ("dalfox", "github.com/hahwul/dalfox/v2@latest", None),
+        ("Gxss", "github.com/KathanP19/Gxss@latest", None),
+        ("kxss", "github.com/Emoe/kxss@latest", None),
     ]
 
-    banner(
-        "FERRAMENTAS DISPONÍVEIS"
-    )
-
-    for tool in tools:
-
-        path = shutil.which(tool)
-
-        if path:
-
-            print(
-                f"[OK]       {tool:<18} {path}"
-            )
-
-        else:
-
-            print(
-                f"[AUSENTE]  {tool:<18}"
-            )
-
-    print()
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
-def main():
-
-    global STOP_REQUESTED
-
-    if TARGET == "EXAMPLE.com":
-
-        print(
-            "ERRO: altere TARGET = "
-            "\"EXAMPLE.com\" para o domínio desejado."
-        )
-
-        sys.exit(1)
-
-    init_report()
-
-    banner(
-        "DEEP RECON 2026\n"
-        f"TARGET: {TARGET}\n"
-        f"OUTPUT: {BASE_DIR}\n"
-        "MODE: SEQUENTIAL / CHECKPOINT / LIVE-HOST CHAIN"
-    )
-
-    tool_status()
-
-    prepare_wordlist_references()
-
-    stages = [
-        ("01_subdomains", stage_subdomains),
-        ("02_dns", stage_dns),
-        ("03_ips", stage_ips),
-        ("04_ports", stage_ports),
-        ("05_services", stage_services),
-        ("06_http", stage_http),
-        ("07_technologies", stage_technologies),
-        ("08_urls", stage_urls),
-        ("09_endpoints", stage_endpoints),
-        ("10_files", stage_files),
-        ("11_directories", stage_directories),
-        ("12_vulnerabilities", stage_vulnerabilities),
-        ("13_consolidation", stage_consolidation),
+    PIPX_TOOLS: list[tuple[str, str, str]] = [
+        ("ggshield", "ggshield", "ggshield"),
+        ("detect-secrets", "detect-secrets", "detect-secrets"),
+        ("uro", "uro", "uro"),
+        ("arjun", "arjun", "arjun"),
+        ("dirsearch", "dirsearch", "dirsearch"),
+        ("wafw00f", "wafw00f", "wafw00f"),
+        ("xnLinkFinder", "git+https://github.com/xnl-h4ck3r/xnLinkFinder.git", "xnlinkfinder"),
+        ("paramspider", "git+https://github.com/devanshbatham/ParamSpider.git", "paramspider"),
     ]
 
-    for name, function in stages:
+    INVENTORY_BINS = [
+        "git", "curl", "jq", "python3", "nmap", "prips", "massdns",
+        "subfinder", "dnsx", "httpx", "naabu", "nuclei", "katana",
+        "asnmap", "mapcidr", "alterx", "tlsx", "cdncheck", "urlfinder",
+        "amass", "assetfinder", "findomain", "anew", "fff", "gf",
+        "qsreplace", "unfurl", "waybackurls", "gau", "gospider",
+        "hakrevdns", "hakrawler", "puredns", "subjs", "subzy",
+        "gowitness", "ffuf", "jsluice", "mantra", "gitleaks",
+        "trufflehog", "kingfisher", "ggshield", "detect-secrets",
+        "uro", "arjun", "dirsearch", "wafw00f", "xnLinkFinder",
+        "paramspider", "dalfox", "Gxss", "kxss",
+    ]
 
-        if STOP_REQUESTED:
-            break
+    def __init__(self, cfg: ReconConfig, logger: Logger) -> None:
+        self.cfg = cfg
+        self.logger = logger
+        self.log_path = cfg.install_log
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.is_linux = platform.system().lower() == "linux"
+        self.sudo = self._detect_sudo()
+        self.bin_dir, self.bin_sudo = self._detect_bin_dir()
 
-        if stage_done(name):
+    def _detect_sudo(self) -> list[str]:
+        if not self.is_linux:
+            return []
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return []
+        if command_exists("sudo"):
+            return ["sudo"]
+        return []
 
-            log(
-                f"[SKIP] {name} -> DONE"
-            )
+    def _detect_bin_dir(self) -> tuple[Path, list[str]]:
+        if not self.is_linux:
+            d = Path.home() / ".local" / "bin"
+            d.mkdir(parents=True, exist_ok=True)
+            return d, []
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return Path("/usr/local/bin"), []
+        if command_exists("sudo"):
+            res = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if res.returncode == 0:
+                return Path("/usr/local/bin"), ["sudo"]
+        d = Path.home() / ".local" / "bin"
+        d.mkdir(parents=True, exist_ok=True)
+        return d, []
 
-            continue
-
-        log(
-            f"[START] {name}"
-        )
-
+    def _exec(
+        self,
+        cmd: list[str],
+        timeout: int = 600,
+        env_extra: Optional[dict[str, str]] = None,
+        cwd: Optional[Path] = None,
+    ) -> int:
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        append_text(self.log_path, f"\n[{now_str()}] $ {' '.join(cmd)}\n")
         try:
-
-            function()
-
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=timeout,
+                env=env,
+                cwd=str(cwd) if cwd else None,
+            )
+            if proc.stdout:
+                append_text(self.log_path, proc.stdout[-12000:] + "\n")
+            return proc.returncode
         except Exception as exc:
+            append_text(self.log_path, f"[EXCEPTION] {exc}\n")
+            return 1
 
-            log(
-                f"[FATAL STAGE ERROR] "
-                f"{name}: {exc}"
+    def _download(self, url: str, dest: Path, timeout: int = 120) -> bool:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "reconbot/2026"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with dest.open("wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+            return dest.exists() and dest.stat().st_size > 0
+        except Exception as exc:
+            append_text(self.log_path, f"[DOWNLOAD ERR] {url}: {exc}\n")
+            return False
+
+    def install_sys_packages(self) -> None:
+        if not self.is_linux:
+            self.logger.log("[DEPS] Sistema nao-Linux detectado; pulando pacotes apt/dnf/pacman.")
+            return
+        self.logger.log("[DEPS] Verificando pacotes base do sistema...")
+        if command_exists("apt-get"):
+            env_apt = {"DEBIAN_FRONTEND": "noninteractive"}
+            base_missing = any(not command_exists(b) for b in ("git", "curl", "jq", "python3", "nmap", "prips", "pipx"))
+            if self.cfg.update_tools or base_missing:
+                self._exec(self.sudo + ["apt-get", "update", "-qq"], env_extra=env_apt)
+                self._exec(
+                    self.sudo
+                    + [
+                        "apt-get", "install", "-y", "-qq",
+                        "git", "curl", "wget", "jq", "unzip", "tar", "ca-certificates",
+                        "build-essential", "gcc", "make", "pkg-config", "libpcap-dev",
+                        "python3", "python3-pip", "python3-venv", "pipx", "prips", "nmap",
+                    ],
+                    env_extra=env_apt,
+                )
+                if not command_exists("massdns"):
+                    self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", "massdns"], env_extra=env_apt)
+                if not any(command_exists(c) for c in ("chromium", "chromium-browser", "google-chrome")):
+                    if self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", "chromium"], env_extra=env_apt) != 0:
+                        self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", "chromium-browser"], env_extra=env_apt)
+        elif command_exists("dnf"):
+            self._exec(
+                self.sudo
+                + [
+                    "dnf", "install", "-y", "-q",
+                    "git", "curl", "wget", "jq", "unzip", "tar", "gcc", "make",
+                    "pkgconfig", "libpcap-devel", "python3", "python3-pip", "pipx", "nmap", "chromium",
+                ]
+            )
+        elif command_exists("pacman"):
+            self._exec(
+                self.sudo
+                + [
+                    "pacman", "-Sy", "--noconfirm", "--needed",
+                    "git", "curl", "wget", "jq", "unzip", "tar", "base-devel",
+                    "libpcap", "python", "python-pip", "python-pipx", "nmap", "chromium",
+                ]
             )
 
-            STATE.setdefault(
-                "stages",
-                {}
-            )[name] = {
-                "status": "FAILED",
-                "finished": now(),
-                "reason": str(exc),
-            }
+        # Compila massdns (dependencia do puredns) se nao vier pela distro
+        if not command_exists("massdns") and command_exists("git") and command_exists("make") and command_exists("gcc"):
+            self.logger.log("[DEPS] Compilando massdns a partir de blechschmidt/massdns...")
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "massdns"
+                if (
+                    self._exec(["git", "clone", "--depth", "1", "https://github.com/blechschmidt/massdns.git", str(repo)]) == 0
+                    and self._exec(["make", "-C", str(repo)]) == 0
+                    and (repo / "bin" / "massdns").exists()
+                ):
+                    self._exec(self.bin_sudo + ["install", "-m", "755", str(repo / "bin" / "massdns"), str(self.bin_dir / "massdns")])
 
-            save_checkpoint()
+    def ensure_go_toolchain(self) -> None:
+        need_go = True
+        if command_exists("go"):
+            res = subprocess.run(["go", "version"], capture_output=True, text=True)
+            m = re.search(r"go1\.(\d+)", res.stdout or "")
+            if m and int(m.group(1)) >= 22:
+                need_go = False
+        if not need_go or not self.is_linux:
+            return
+        mach = platform.machine().lower()
+        arch = "amd64" if mach in ("x86_64", "amd64") else ("arm64" if mach in ("aarch64", "arm64") else "")
+        if not arch:
+            self.logger.log(f"[AVISO] Arquitetura {mach} nao suportada para auto-instalacao do Go.")
+            return
+        try:
+            with urllib.request.urlopen("https://go.dev/VERSION?m=text", timeout=30) as resp:
+                go_ver = resp.read().decode("utf-8", errors="ignore").splitlines()[0].strip()
+        except Exception as exc:
+            self.logger.log(f"[AVISO] Falha ao consultar versao do Go: {exc}")
+            return
+        self.logger.log(f"[DEPS] Instalando Go ({go_ver} linux-{arch})...")
+        with tempfile.TemporaryDirectory() as tmp:
+            tgz = Path(tmp) / "go.tar.gz"
+            if not self._download(f"https://go.dev/dl/{go_ver}.linux-{arch}.tar.gz", tgz, timeout=300):
+                self.logger.log("[AVISO] Falha ao baixar tarball do Go.")
+                return
+            if self.bin_dir == Path("/usr/local/bin"):
+                self._exec(self.bin_sudo + ["rm", "-rf", "/usr/local/go"])
+                self._exec(self.bin_sudo + ["tar", "-C", "/usr/local", "-xzf", str(tgz)])
+            else:
+                local_go = Path.home() / ".local" / "go"
+                shutil.rmtree(local_go, ignore_errors=True)
+                with tarfile.open(tgz, "r:gz") as tf:
+                    tf.extractall(Path.home() / ".local")
+        enrich_path()
 
-            break
+    def ensure_go_tool(self, bin_name: str, module: str, cgo: Optional[str] = None) -> None:
+        if command_exists(bin_name) and not self.cfg.update_tools:
+            return
+        if not command_exists("go"):
+            self.logger.log(f"[AVISO] Go indisponivel; pulando {bin_name}.")
+            return
+        self.logger.log(f"[DEPS] Instalando/atualizando (go): {bin_name}")
+        extra = {"CGO_ENABLED": cgo} if cgo is not None else None
+        rc = self._exec(["go", "install", "-v", module], timeout=600, env_extra=extra)
+        if rc != 0:
+            self.logger.log(f"[AVISO] Falha ao instalar/atualizar {bin_name} (ver {self.log_path}).")
 
-        if STOP_REQUESTED:
-            break
+    def ensure_pd_tools(self) -> None:
+        self.ensure_go_tool("pdtm", "github.com/projectdiscovery/pdtm/cmd/pdtm@latest")
+        enrich_path()
+        if command_exists("pdtm"):
+            self.logger.log("[DEPS] Sincronizando suite ProjectDiscovery via pdtm...")
+            self._exec(["pdtm", "-i", ",".join(self.PD_MODULES.keys())], timeout=900)
+            if self.cfg.update_tools:
+                self._exec(["pdtm", "-ua"], timeout=900)
+            enrich_path()
+        for tool_name, mod in self.PD_MODULES.items():
+            if not command_exists(tool_name):
+                self.ensure_go_tool(tool_name, mod)
+        if command_exists("nuclei"):
+            self.logger.log("[DEPS] Atualizando templates do Nuclei...")
+            self._exec(["nuclei", "-ut", "-silent"], timeout=600)
 
-    save_checkpoint()
+    def ensure_binary_tools(self) -> None:
+        if not self.is_linux:
+            return
+        mach = platform.machine().lower()
 
-    banner(
-        "DEEP RECON — FINAL STATUS"
-    )
+        # TruffleHog (script oficial trufflesecurity)
+        if not command_exists("trufflehog") or self.cfg.update_tools:
+            self.logger.log("[DEPS] Instalando/atualizando TruffleHog...")
+            with tempfile.TemporaryDirectory() as tmp:
+                sh_script = Path(tmp) / "install_th.sh"
+                if self._download(
+                    "https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh",
+                    sh_script,
+                ):
+                    self._exec(self.bin_sudo + ["sh", str(sh_script), "-b", str(self.bin_dir)], timeout=300)
 
-    log(
-        f"TARGET: {TARGET}"
-    )
+        # Kingfisher (script oficial mongodb/kingfisher)
+        if not command_exists("kingfisher") or self.cfg.update_tools:
+            self.logger.log("[DEPS] Instalando/atualizando Kingfisher (MongoDB)...")
+            with tempfile.TemporaryDirectory() as tmp:
+                kf_script = Path(tmp) / "install_kf.sh"
+                if self._download(
+                    "https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.sh",
+                    kf_script,
+                ):
+                    self._exec(self.bin_sudo + ["bash", str(kf_script), str(self.bin_dir)], timeout=300)
+                    nested = self.bin_dir / "bin" / "kingfisher"
+                    target = self.bin_dir / "kingfisher"
+                    if nested.exists() and not target.exists():
+                        self._exec(self.bin_sudo + ["mv", "-f", str(nested), str(target)])
 
-    log(
-        f"OUTPUT: {BASE_DIR}"
-    )
+        # Findomain (release oficial GitHub ZIP)
+        if not command_exists("findomain") or self.cfg.update_tools:
+            self.logger.log("[DEPS] Instalando/atualizando Findomain...")
+            zip_name = "findomain-aarch64.zip" if mach in ("aarch64", "arm64") else "findomain-linux.zip"
+            with tempfile.TemporaryDirectory() as tmp:
+                zf_path = Path(tmp) / zip_name
+                if self._download(f"https://github.com/Findomain/Findomain/releases/latest/download/{zip_name}", zf_path):
+                    try:
+                        with zipfile.ZipFile(zf_path, "r") as zf:
+                            zf.extractall(tmp)
+                        extracted = Path(tmp) / "findomain"
+                        if extracted.exists():
+                            self._exec(self.bin_sudo + ["install", "-m", "755", str(extracted), str(self.bin_dir / "findomain")])
+                    except Exception as exc:
+                        append_text(self.log_path, f"[FINDOMAIN ERR] {exc}\n")
 
-    log(
-        f"REPORT: {REPORT}"
-    )
+        # Fallback binario oficial para Gitleaks caso go install falhe
+        if not command_exists("gitleaks"):
+            self.logger.log("[DEPS] Baixando binario oficial do Gitleaks (fallback)...")
+            gl_arch = "arm64" if mach in ("aarch64", "arm64") else "x64"
+            try:
+                req = urllib.request.Request(
+                    "https://api.github.com/repos/gitleaks/gitleaks/releases/latest",
+                    headers={"User-Agent": "reconbot/2026"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    tag = json.loads(resp.read().decode("utf-8")).get("tag_name", "").lstrip("v")
+                if tag:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        tgz = Path(tmp) / "gitleaks.tar.gz"
+                        url = f"https://github.com/gitleaks/gitleaks/releases/download/v{tag}/gitleaks_{tag}_linux_{gl_arch}.tar.gz"
+                        if self._download(url, tgz):
+                            with tarfile.open(tgz, "r:gz") as tf:
+                                tf.extract("gitleaks", path=tmp)
+                            self._exec(self.bin_sudo + ["install", "-m", "755", str(Path(tmp) / "gitleaks"), str(self.bin_dir / "gitleaks")])
+            except Exception as exc:
+                append_text(self.log_path, f"[GITLEAKS FALLBACK ERR] {exc}\n")
 
-    log(
-        f"CHECKPOINT: {CHECKPOINT}"
-    )
+    def ensure_pipx_tools(self) -> None:
+        if not command_exists("pipx"):
+            if self._exec([sys.executable, "-m", "pip", "install", "--user", "--break-system-packages", "pipx"]) != 0:
+                self._exec([sys.executable, "-m", "pip", "install", "--user", "pipx"])
+            enrich_path()
+        if not command_exists("pipx"):
+            self.logger.log("[AVISO] pipx indisponivel; pulando instalacao de ferramentas Python CLI.")
+            return
+        self._exec(["pipx", "ensurepath"])
+        enrich_path()
+        for bin_name, spec, pkg_name in self.PIPX_TOOLS:
+            if command_exists(bin_name) and not self.cfg.update_tools:
+                continue
+            if not command_exists(bin_name):
+                self.logger.log(f"[DEPS] Instalando (pipx): {bin_name}")
+                if self._exec(["pipx", "install", spec], timeout=600) != 0:
+                    self._exec(["pipx", "install", "--force", spec], timeout=600)
+            else:
+                self.logger.log(f"[DEPS] Atualizando (pipx): {bin_name}")
+                if spec.startswith("git+"):
+                    self._exec(["pipx", "install", "--force", spec], timeout=600)
+                else:
+                    if self._exec(["pipx", "upgrade", pkg_name], timeout=600) != 0:
+                        self._exec(["pipx", "install", "--force", spec], timeout=600)
 
-    if STOP_REQUESTED:
+    def _sync_git_repo(self, url: str, dest: Path) -> None:
+        if not command_exists("git"):
+            return
+        if not (dest / ".git").exists():
+            self.logger.log(f"[DEPS] Clonando {dest.name}...")
+            self._exec(["git", "clone", "--depth", "1", url, str(dest)], timeout=300)
+        elif self.cfg.update_tools:
+            self._exec(["git", "-C", str(dest), "pull", "--ff-only"], timeout=180)
 
-        log(
-            "STATUS: INTERROMPIDO"
+    def _ensure_repo_venv(self, repo_dir: Path) -> None:
+        req = repo_dir / "requirements.txt"
+        if not req.exists():
+            return
+        venv_dir = repo_dir / ".venv"
+        py_bin = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        marker = venv_dir / ".deps_installed"
+        if not py_bin.exists():
+            self._exec([sys.executable, "-m", "venv", str(venv_dir)], timeout=180)
+        if py_bin.exists() and (self.cfg.update_tools or not marker.exists()):
+            self._exec([str(py_bin), "-m", "pip", "install", "-q", "--upgrade", "pip"], timeout=180)
+            if self._exec([str(py_bin), "-m", "pip", "install", "-q", "-r", str(req)], timeout=300) == 0:
+                marker.write_text(now_str() + "\n", encoding="utf-8")
+
+    def ensure_helpers_and_wordlists(self) -> None:
+        self._sync_git_repo("https://github.com/m4ll0k/SecretFinder.git", SCRIPT_DIR / "SecretFinder")
+        self._ensure_repo_venv(SCRIPT_DIR / "SecretFinder")
+
+        self._sync_git_repo("https://github.com/m4ll0k/takeover.git", SCRIPT_DIR / "takeover")
+        self._ensure_repo_venv(SCRIPT_DIR / "takeover")
+
+        self._sync_git_repo("https://github.com/IvanGlinkin/Fast-Google-Dorks-Scan.git", SCRIPT_DIR / "Fast-Google-Dorks-Scan")
+        fgds = SCRIPT_DIR / "Fast-Google-Dorks-Scan" / "FGDS.sh"
+        if fgds.exists() and self.is_linux:
+            try:
+                fgds.chmod(0o755)
+            except OSError:
+                pass
+
+        gf_repo = SCRIPT_DIR / "Gf-Patterns"
+        self._sync_git_repo("https://github.com/1ndianl33t/Gf-Patterns.git", gf_repo)
+        if gf_repo.is_dir():
+            gf_home = Path.home() / ".gf"
+            gf_home.mkdir(parents=True, exist_ok=True)
+            for jf in gf_repo.glob("*.json"):
+                shutil.copy2(jf, gf_home / jf.name)
+
+        # Resolvers atualizados para puredns/massdns (trickest/resolvers)
+        puredns_cfg = Path.home() / ".config" / "puredns"
+        puredns_cfg.mkdir(parents=True, exist_ok=True)
+        for fname in ("resolvers.txt", "resolvers-trusted.txt"):
+            dest = puredns_cfg / fname
+            if not dest.exists() or dest.stat().st_size == 0 or self.cfg.update_tools:
+                if self._download(f"https://raw.githubusercontent.com/trickest/resolvers/main/{fname}", dest):
+                    if fname == "resolvers.txt":
+                        shutil.copy2(dest, SCRIPT_DIR / "resolvers.txt")
+
+    def print_inventory(self) -> None:
+        present = [b for b in self.INVENTORY_BINS if command_exists(b)]
+        missing = [b for b in self.INVENTORY_BINS if not command_exists(b)]
+        self.logger.log(f"[DEPS] Inventario: {len(present)}/{len(self.INVENTORY_BINS)} binarios disponiveis.")
+        if missing:
+            self.logger.log(f"[AVISO] Ausentes ({len(missing)}): {', '.join(missing)} (ver {self.log_path})")
+
+    def run_all(self) -> None:
+        self.logger.banner(
+            f"PREFLIGHT — INSTALACAO E ATUALIZACAO DE FERRAMENTAS (update={self.cfg.update_tools})"
         )
+        enrich_path()
+        self.install_sys_packages()
+        self.ensure_go_toolchain()
+        self.ensure_pd_tools()
+        for bin_name, mod, cgo in self.GO_TOOLS:
+            self.ensure_go_tool(bin_name, mod, cgo)
+        self.ensure_binary_tools()
+        self.ensure_pipx_tools()
+        self.ensure_helpers_and_wordlists()
+        enrich_path()
+        self.print_inventory()
 
-        log(
-            "Próxima execução continuará "
-            "pelo checkpoint."
+
+# ============================================================
+# WORDLISTS E AUXILIARES LOCAIS
+# ============================================================
+
+
+def detect_seclists(override: Optional[Path]) -> Optional[Path]:
+    candidates = [
+        override,
+        SCRIPT_DIR / "tools" / "SecLists",
+        Path("/opt/SecLists"),
+        Path("/usr/share/seclists"),
+        Path.home() / "SecLists",
+    ]
+    for c in candidates:
+        if c and c.is_dir():
+            return c
+    return None
+
+
+def resolve_wordlists(cfg: ReconConfig) -> dict[str, list[Path]]:
+    sl = detect_seclists(cfg.seclists_dir)
+    sources: dict[str, list[Path]] = {"dns": [], "api": [], "web": [], "files": []}
+    local_api = SCRIPT_DIR / "httparchive_apiroutes_2023_05_28.txt"
+    if local_api.is_file():
+        sources["api"].append(local_api)
+    if sl:
+        candidates = {
+            "dns": [
+                sl / "Discovery/DNS/subdomains-top1million-5000.txt",
+                sl / "Discovery/DNS/subdomains-top1million-20000.txt",
+                sl / "Discovery/DNS/bitquark-subdomains-top100000.txt",
+            ],
+            "api": [
+                sl / "Discovery/Web-Content/api/api-endpoints.txt",
+                sl / "Discovery/Web-Content/api/objects.txt",
+                sl / "Discovery/Web-Content/swagger.txt",
+            ],
+            "web": [
+                sl / "Discovery/Web-Content/raft-small-directories.txt",
+                sl / "Discovery/Web-Content/raft-medium-directories.txt",
+                sl / "Discovery/Web-Content/trickest-robots-disallowed-wordlists/top-10000.txt",
+            ],
+            "files": [
+                sl / "Discovery/Web-Content/raft-small-files.txt",
+                sl / "Discovery/Web-Content/raft-medium-files.txt",
+            ],
+        }
+        for cat, paths in candidates.items():
+            for p in paths:
+                if p.is_file():
+                    sources[cat].append(p)
+    dirb_common = Path("/usr/share/wordlists/dirb/common.txt")
+    if dirb_common.is_file():
+        sources["web"].append(dirb_common)
+    return sources
+
+
+def find_resolvers_file() -> Optional[Path]:
+    for cand in (
+        Path.home() / ".config" / "puredns" / "resolvers.txt",
+        SCRIPT_DIR / "resolvers.txt",
+    ):
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def find_repo_python(repo_name: str) -> str:
+    py = SCRIPT_DIR / repo_name / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    return str(py) if py.exists() else sys.executable
+
+
+# ============================================================
+# HELPER DE EXECUCAO PARALELA
+# ============================================================
+
+
+def run_tasks_parallel(cfg: ReconConfig, tasks: list[Callable[[], None]]) -> None:
+    if not tasks:
+        return
+    if not cfg.parallel or cfg.jobs <= 1 or len(tasks) == 1:
+        for fn in tasks:
+            if STOP_EVENT.is_set():
+                break
+            fn()
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(cfg.jobs, len(tasks))) as pool:
+        futures = [pool.submit(fn) for fn in tasks]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                fut.result()
+            except Exception as exc:
+                with PRINT_LOCK:
+                    print(f"[{now_str()}] [TASK ERR] {exc}", flush=True)
+
+
+def extract_json_strings(obj) -> list[str]:
+    found: list[str] = []
+    if isinstance(obj, str):
+        found.append(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(extract_json_strings(item))
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            found.extend(extract_json_strings(val))
+    return found
+
+
+# ============================================================
+# 01 — SUBDOMAIN & PASSIVE ASSET DISCOVERY
+# ============================================================
+
+
+def stage_01_subdomains(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "01_subdomains"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("01 — SUBDOMAIN & PASSIVE ASSET DISCOVERY")
+    out_dir = cfg.dirs[stage]
+    discovered: set[str] = {cfg.target}
+    disc_lock = threading.Lock()
+
+    def add_hosts(items: Iterable[str]) -> None:
+        valid = {normalize_host(x) for x in items if cfg.valid_target_host(x)}
+        if valid:
+            with disc_lock:
+                discovered.update(valid)
+
+    def task_subfinder() -> None:
+        sf_json = out_dir / "subfinder.jsonl"
+        run_cmd(
+            cfg, ckpt, logger, stage, "subfinder",
+            ["subfinder", "-d", cfg.target, "-all", "-recursive", "-oJ", "-cs", "-silent", "-o", str(sf_json)],
+            timeout=3600,
         )
+        hosts: set[str] = set()
+        if sf_json.exists():
+            for line in read_lines(sf_json):
+                try:
+                    data = json.loads(line)
+                    for s in extract_json_strings(data):
+                        if cfg.valid_target_host(s):
+                            hosts.add(normalize_host(s))
+                except json.JSONDecodeError:
+                    if cfg.valid_target_host(line):
+                        hosts.add(normalize_host(line))
+        write_fresh_unique(hosts, out_dir / "subfinder.txt")
+        add_hosts(hosts)
 
+    def task_amass() -> None:
+        amass_out = out_dir / "amass.txt"
+        cmd = ["amass", "enum", "-d", cfg.target, "-timeout", "10", "-o", str(amass_out)]
+        cmd.insert(2, "-active" if cfg.profile == "deep" else "-passive")
+        run_cmd(cfg, ckpt, logger, stage, "amass", cmd, timeout=3600)
+        dom_re = re.compile(r"(?:[a-z0-9_-]+\.)+" + re.escape(cfg.target), re.I)
+        if amass_out.exists():
+            text = amass_out.read_text(encoding="utf-8", errors="ignore")
+            add_hosts(dom_re.findall(text))
+
+    def task_assetfinder() -> None:
+        af_out = out_dir / "assetfinder.txt"
+        _, out = run_cmd(
+            cfg, ckpt, logger, stage, "assetfinder",
+            ["assetfinder", "--subs-only", cfg.target],
+            output_file=af_out, timeout=1800,
+        )
+        add_hosts(clean_lines(out) or read_lines(af_out))
+
+    def task_findomain() -> None:
+        fd_out = out_dir / "findomain.txt"
+        run_cmd(
+            cfg, ckpt, logger, stage, "findomain",
+            ["findomain", "-t", cfg.target, "-q", "-u", str(fd_out)],
+            timeout=1800,
+        )
+        add_hosts(read_lines(fd_out))
+
+    def task_chaos() -> None:
+        chaos_bin = "chaos" if command_exists("chaos") else ("chaos-client" if command_exists("chaos-client") else "")
+        if not chaos_bin or not os.environ.get("PDCP_API_KEY"):
+            return
+        ch_out = out_dir / "chaos.txt"
+        _, out = run_cmd(
+            cfg, ckpt, logger, stage, "chaos",
+            [chaos_bin, "-d", cfg.target, "-silent"],
+            output_file=ch_out, timeout=1800,
+        )
+        add_hosts(clean_lines(out) or read_lines(ch_out))
+
+    def task_asn() -> None:
+        if not command_exists("asnmap"):
+            return
+        asn_out = out_dir / "asnmap.txt"
+        run_cmd(cfg, ckpt, logger, stage, "asnmap", ["asnmap", "-d", cfg.target, "-silent", "-o", str(asn_out)], timeout=600)
+        cidrs = sorted(set(re.findall(r"(?:\d{1,3}\.){3}\d{1,3}/\d+", asn_out.read_text(encoding="utf-8", errors="ignore") if asn_out.exists() else "")))
+        write_fresh_unique(cidrs, out_dir / "asn-cidrs.txt")
+        if cidrs and command_exists("prips") and command_exists("hakrevdns"):
+            ips: set[str] = set()
+            for cidr in cidrs:
+                try:
+                    p = subprocess.run(["prips", cidr], capture_output=True, text=True, timeout=60)
+                    ips.update(clean_lines(p.stdout))
+                    if len(ips) > 65536:
+                        break
+                except Exception:
+                    pass
+            if 0 < len(ips) <= 65536:
+                ip_file = out_dir / "asn-ips.txt"
+                write_fresh_unique(ips, ip_file)
+                rev_out = out_dir / "asn-hakrevdns.txt"
+                _, out = run_cmd(
+                    cfg, ckpt, logger, stage, "hakrevdns",
+                    ["hakrevdns", "-t", "50", "-U", "-d"],
+                    output_file=rev_out, stdin_file=ip_file, timeout=1800,
+                )
+                add_hosts(clean_lines(out) or read_lines(rev_out))
+
+    def task_helpers() -> None:
+        st_py = SCRIPT_DIR / "securitytrails.py"
+        if st_py.is_file():
+            st_out = out_dir / "securitytrails.txt"
+            _, out = run_cmd(cfg, ckpt, logger, stage, "securitytrails", [sys.executable, str(st_py), cfg.target], output_file=st_out, timeout=600)
+            add_hosts(clean_lines(out) or read_lines(st_out))
+        for fgds in (SCRIPT_DIR / "FGDS.sh", SCRIPT_DIR / "Fast-Google-Dorks-Scan" / "FGDS.sh"):
+            if fgds.is_file() and command_exists("bash"):
+                run_cmd(cfg, ckpt, logger, stage, "dorks", ["bash", str(fgds), cfg.target], output_file=out_dir / "dorks.txt", timeout=600)
+                break
+
+    run_tasks_parallel(
+        cfg,
+        [task_subfinder, task_amass, task_assetfinder, task_findomain, task_chaos, task_asn, task_helpers],
+    )
+    if STOP_EVENT.is_set():
+        return
+
+    all_subs_file = out_dir / "all-subdomains.txt"
+    saved = save_unique(discovered, all_subs_file, diff_path=cfg.dirs["diffs"] / "new-subdomains.txt")
+    logger.log(f"[01_subdomains] Candidatos consolidados: {len(saved)}")
+
+    # Permutacoes inteligentes (alterx + puredns resolve): incorpora SOMENTE permutacoes resolvidas.
+    if cfg.profile != "fast" and command_exists("alterx") and saved:
+        perms_file = out_dir / "alterx-perms.txt"
+        run_cmd(
+            cfg, ckpt, logger, stage, "alterx",
+            ["alterx", "-l", str(all_subs_file), "-en", "-limit", "50000", "-silent", "-o", str(perms_file)],
+            timeout=1200,
+        )
+        if perms_file.exists() and perms_file.stat().st_size > 0:
+            resolved_perms = out_dir / "permute-resolved.txt"
+            if command_exists("puredns"):
+                resolvers = find_resolvers_file()
+                pd_cmd = ["puredns", "resolve", str(perms_file), "-w", str(resolved_perms), "-q"]
+                if resolvers:
+                    pd_cmd.extend(["-r", str(resolvers)])
+                else:
+                    pd_cmd.append("--trusted-only")
+                run_cmd(cfg, ckpt, logger, stage, "puredns-permute", pd_cmd, timeout=3600)
+            elif command_exists("dnsx"):
+                run_cmd(
+                    cfg, ckpt, logger, stage, "dnsx-permute",
+                    ["dnsx", "-l", str(perms_file), "-silent", "-retry", "1", "-timeout", "4", "-t", "50", "-rl", str(cfg.rate_limit * 3), "-duc", "-o", str(resolved_perms)],
+                    timeout=3600,
+                )
+            perm_hosts = [h for h in read_lines(resolved_perms) if cfg.valid_target_host(h)]
+            if perm_hosts:
+                saved = save_unique(perm_hosts, all_subs_file, diff_path=cfg.dirs["diffs"] / "new-subdomains.txt")
+                logger.log(f"[01_subdomains] Permutacoes resolvidas: {len(perm_hosts)} | Total: {len(saved)}")
+
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 02 — DNS RESOLUTION (UNICA PASSADA JSON -> HOSTS RESOLVIDOS)
+# ============================================================
+
+
+def stage_02_dns(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "02_dns"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("02 — DNS RESOLUTION (SINGLE-PASS JSON)")
+    out_dir = cfg.dirs[stage]
+    subs_file = cfg.dirs["01_subdomains"] / "all-subdomains.txt"
+    subdomains = cfg.filter_excluded(read_lines(subs_file))
+    if not subdomains:
+        logger.log("[02_dns] Nenhum subdominio disponivel.")
+        ckpt.mark_stage(stage, "DONE")
+        return
+
+    candidates_file = out_dir / "candidates.txt"
+    write_fresh_unique(subdomains, candidates_file)
+    dns_jsonl = out_dir / "dnsx.jsonl"
+
+    run_cmd(
+        cfg, ckpt, logger, stage, "dnsx",
+        [
+            "dnsx", "-l", str(candidates_file),
+            "-all", "-a", "-aaaa", "-cname", "-ns", "-txt", "-mx", "-soa", "-srv", "-caa",
+            "-resp", "-json", "-retry", "2", "-timeout", "5",
+            "-t", "50", "-rl", str(cfg.rate_limit * 3), "-duc",
+            "-o", str(dns_jsonl),
+        ],
+        timeout=3600,
+    )
+    if STOP_EVENT.is_set():
+        return
+
+    resolved_hosts: set[str] = set()
+    cname_hosts: set[str] = set()
+    ipv4s: set[str] = set()
+    records_by_type: dict[str, set[str]] = {t: set() for t in ("a", "aaaa", "cname", "mx", "ns", "txt", "soa", "srv", "caa")}
+
+    if dns_jsonl.exists():
+        for line in read_lines(dns_jsonl):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            host = normalize_host(str(rec.get("host", "")))
+            if host and cfg.valid_target_host(host):
+                resolved_hosts.add(host)
+            for typ in records_by_type:
+                vals = rec.get(typ)
+                if isinstance(vals, list):
+                    for v in vals:
+                        records_by_type[typ].add(f"{host} [{v}]")
+                        if typ == "a":
+                            for ip in IPV4_RE.findall(str(v)):
+                                if not cfg.is_excluded(ip):
+                                    ipv4s.add(ip)
+                        elif typ == "cname" and host:
+                            cname_hosts.add(host)
+
+    for typ, rows in records_by_type.items():
+        if rows:
+            write_fresh_unique(rows, out_dir / f"dnsx-{typ}.txt")
+
+    resolved_file = out_dir / "resolved-hosts.txt"
+    cname_file = out_dir / "cname-hosts.txt"
+    save_unique(resolved_hosts, resolved_file, diff_path=cfg.dirs["diffs"] / "new-resolved.txt")
+    save_unique(cname_hosts, cname_file)
+    save_unique(ipv4s, cfg.dirs["03_ips"] / "ipv4.txt", diff_path=cfg.dirs["diffs"] / "new-ips.txt")
+
+    logger.log(
+        f"[02_dns] Resolvidos reais: {len(resolved_hosts)} | CNAMEs: {len(cname_hosts)} | IPv4: {len(ipv4s)}"
+    )
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 03 — IP CONSOLIDATION, CDN FILTERING & CIDR AGGREGATION
+# ============================================================
+
+
+def stage_03_ips(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "03_ips"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("03 — IP CONSOLIDATION & CDN FILTERING")
+    out_dir = cfg.dirs[stage]
+    ipv4_file = out_dir / "ipv4.txt"
+    ips = cfg.filter_excluded(read_lines(ipv4_file))
+    if not ips:
+        logger.log("[03_ips] Nenhum IP disponivel.")
+        ckpt.mark_stage(stage, "DONE")
+        return
+
+    write_fresh_unique(ips, out_dir / "all-ips.txt")
+    non_cdn_file = out_dir / "non-cdn-ips.txt"
+    cdn_jsonl = out_dir / "cdncheck.jsonl"
+
+    if command_exists("cdncheck"):
+        run_cmd(
+            cfg, ckpt, logger, stage, "cdncheck",
+            ["cdncheck", "-i", str(ipv4_file), "-j", "-nc", "-o", str(cdn_jsonl)],
+            timeout=1200,
+        )
+        non_cdn: set[str] = set()
+        cdn_rows: list[str] = []
+        if cdn_jsonl.exists():
+            for line in read_lines(cdn_jsonl):
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ip = str(rec.get("input") or rec.get("ip") or "").strip()
+                if not ip:
+                    continue
+                if rec.get("cdn") or rec.get("waf"):
+                    provider = rec.get("cdn_name") or rec.get("waf_name") or "cdn"
+                    cdn_rows.append(f"{ip}\t{provider}")
+                else:
+                    non_cdn.add(ip)
+        write_fresh_unique(cdn_rows, out_dir / "cdn-ips.tsv")
+        write_fresh_unique(non_cdn or ips, non_cdn_file)
     else:
+        write_fresh_unique(ips, non_cdn_file)
 
-        all_done = all(
-            stage_done(name)
-            for name, _ in stages
+    if command_exists("mapcidr") and count_lines(non_cdn_file) > 0:
+        run_cmd(
+            cfg, ckpt, logger, stage, "mapcidr",
+            ["mapcidr", "-cl", str(non_cdn_file), "-aggregate", "-silent", "-o", str(out_dir / "cidrs.txt")],
+            timeout=600,
         )
 
-        if all_done:
+    logger.log(f"[03_ips] Total IPs: {len(ips)} | Nao-CDN: {count_lines(non_cdn_file)}")
+    ckpt.mark_stage(stage, "DONE")
 
-            log(
-                "STATUS: CONCLUÍDO"
+
+# ============================================================
+# 04 — PORT DISCOVERY (APENAS IPS NAO-CDN)
+# ============================================================
+
+
+def stage_04_ports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "04_ports"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("04 — PORT DISCOVERY (NON-CDN IPS)")
+    out_dir = cfg.dirs[stage]
+    hosts_file = cfg.dirs["03_ips"] / "non-cdn-ips.txt"
+    if not hosts_file.exists() or count_lines(hosts_file) == 0:
+        hosts_file = cfg.dirs["02_dns"] / "resolved-hosts.txt"
+    if not hosts_file.exists() or count_lines(hosts_file) == 0:
+        logger.log("[04_ports] Sem IPs ou hosts resolvidos.")
+        ckpt.mark_stage(stage, "DONE")
+        return
+
+    naabu_jsonl = out_dir / "naabu.jsonl"
+    top_ports = "1000" if cfg.profile == "deep" else "100"
+    run_cmd(
+        cfg, ckpt, logger, stage, "naabu",
+        [
+            "naabu", "-list", str(hosts_file),
+            "-top-ports", top_ports, "-rate", "100", "-c", "25",
+            "-scan-type", "CONNECT", "-Pn", "-json", "-silent", "-duc",
+            "-o", str(naabu_jsonl),
+        ],
+        timeout=3600,
+    )
+    if STOP_EVENT.is_set():
+        return
+
+    open_pairs: set[str] = set()
+    open_hosts: set[str] = set()
+    open_ports: set[int] = set()
+    if naabu_jsonl.exists():
+        for line in read_lines(naabu_jsonl):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            host = str(rec.get("ip") or rec.get("host") or "").strip()
+            port = rec.get("port")
+            if host and port:
+                open_pairs.add(f"{host}:{port}")
+                open_hosts.add(host)
+                try:
+                    open_ports.add(int(port))
+                except (TypeError, ValueError):
+                    pass
+
+    write_fresh_unique(open_pairs, out_dir / "open-ports.txt")
+    write_fresh_unique(open_hosts, out_dir / "open-hosts.txt")
+    write_fresh_unique([str(p) for p in sorted(open_ports)], out_dir / "unique-ports.txt")
+    logger.log(f"[04_ports] Pares host:porta abertos: {len(open_pairs)}")
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 05 — TLS CERTIFICATE DISCOVERY & SERVICE FINGERPRINTING
+# ============================================================
+
+
+def stage_05_services(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "05_services"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("05 — TLS CERTIFICATES & SERVICE FINGERPRINTING")
+    out_dir = cfg.dirs[stage]
+
+    tls_targets = set(read_lines(cfg.dirs["02_dns"] / "resolved-hosts.txt"))
+    tls_targets.update(read_lines(cfg.dirs["03_ips"] / "non-cdn-ips.txt"))
+    tls_targets.update(read_lines(cfg.dirs["04_ports"] / "open-ports.txt"))
+    tls_in = out_dir / "tls-targets.txt"
+    write_fresh_unique(cfg.filter_excluded(tls_targets), tls_in)
+
+    if count_lines(tls_in) > 0 and command_exists("tlsx"):
+        tls_jsonl = out_dir / "tlsx.jsonl"
+        run_cmd(
+            cfg, ckpt, logger, stage, "tlsx",
+            ["tlsx", "-l", str(tls_in), "-cn", "-san", "-json", "-silent", "-nc", "-o", str(tls_jsonl)],
+            timeout=1800,
+        )
+        tls_domains: set[str] = set()
+        if tls_jsonl.exists():
+            for line in read_lines(tls_jsonl):
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                cands: list[str] = []
+                if rec.get("subject_cn"):
+                    cands.append(str(rec["subject_cn"]))
+                if isinstance(rec.get("subject_an"), list):
+                    cands.extend(str(x) for x in rec["subject_an"])
+                for cand in cands:
+                    if cfg.valid_target_host(cand):
+                        tls_domains.add(normalize_host(cand))
+        if tls_domains:
+            write_fresh_unique(tls_domains, out_dir / "tlsx-domains.txt")
+            save_unique(tls_domains, cfg.dirs["01_subdomains"] / "all-subdomains.txt", cfg.dirs["diffs"] / "new-subdomains.txt")
+            save_unique(tls_domains, cfg.dirs["02_dns"] / "resolved-hosts.txt", cfg.dirs["diffs"] / "new-resolved.txt")
+            logger.log(f"[05_services] Dominios extraidos de certificados TLS: {len(tls_domains)}")
+
+    # Nmap direcionado exclusivamente as portas confirmadas pelo naabu
+    open_hosts = read_lines(cfg.dirs["04_ports"] / "open-hosts.txt")
+    unique_ports = read_lines(cfg.dirs["04_ports"] / "unique-ports.txt")
+    if cfg.profile != "fast" and command_exists("nmap") and open_hosts and unique_ports:
+        if len(open_hosts) <= 100:
+            nmap_hosts = out_dir / "nmap-hosts.txt"
+            write_fresh_unique(open_hosts, nmap_hosts)
+            port_spec = ",".join(unique_ports)
+            run_cmd(
+                cfg, ckpt, logger, stage, "nmap-services",
+                [
+                    "nmap", "-sV", "-sC", "-Pn", "--open", "-T3",
+                    "-p", port_spec, "-iL", str(nmap_hosts),
+                    "-oN", str(out_dir / "nmap-services.txt"),
+                    "-oX", str(out_dir / "nmap-services.xml"),
+                ],
+                timeout=3600,
             )
-
         else:
+            logger.log(f"[05_services] Nmap pulado: {len(open_hosts)} hosts excede o limite seguro de 100.")
 
-            log(
-                "STATUS: PARCIAL — "
-                "há etapas não concluídas."
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 06 — LIVE HTTP DISCOVERY, PRIORITIES & SCREENSHOTS
+# ============================================================
+
+
+def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "06_http"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("06 — LIVE HTTP DISCOVERY & SCREENSHOTS")
+    out_dir = cfg.dirs[stage]
+
+    targets = set(read_lines(cfg.dirs["02_dns"] / "resolved-hosts.txt"))
+    if not targets:
+        targets.update(read_lines(cfg.dirs["01_subdomains"] / "all-subdomains.txt"))
+    targets.update(read_lines(cfg.dirs["04_ports"] / "open-ports.txt"))
+    targets_file = out_dir / "httpx-targets.txt"
+    write_fresh_unique(cfg.filter_excluded(targets), targets_file)
+    if count_lines(targets_file) == 0:
+        logger.log("[06_http] Nenhum alvo HTTP disponivel.")
+        ckpt.mark_stage(stage, "DONE")
+        return
+
+    http_jsonl = out_dir / "httpx.jsonl"
+    run_cmd(
+        cfg, ckpt, logger, stage, "httpx",
+        [
+            "httpx", "-l", str(targets_file), "-json",
+            "-sc", "-cl", "-ct", "-location", "-favicon", "-jarm", "-rt",
+            "-title", "-server", "-td", "-cpe", "-wp", "-method", "-ws",
+            "-ip", "-cname", "-asn", "-cdn", "-probe", "-tls-grab", "-hash", "sha256",
+            "-timeout", "10", "-retries", "1",
+            "-threads", str(cfg.threads), "-rl", str(cfg.rate_limit),
+            "-no-color", "-duc", "-o", str(http_jsonl),
+        ],
+        timeout=3600,
+    )
+    if STOP_EVENT.is_set():
+        return
+
+    live_urls: set[str] = set()
+    urls_200: set[str] = set()
+    live_hosts: set[str] = set()
+    non_cdn_ips: set[str] = set()
+    techs: set[str] = set()
+
+    if http_jsonl.exists():
+        for line in read_lines(http_jsonl):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            sc = int(rec.get("status_code") or 0)
+            url = str(rec.get("url") or "").strip()
+            if sc > 0 and url and not cfg.is_excluded(url):
+                live_urls.add(url)
+                if sc == 200:
+                    urls_200.add(url)
+                base = extract_base_url(url)
+                if base:
+                    live_hosts.add(normalize_host(base))
+            hip = str(rec.get("host_ip") or "").strip()
+            if hip and not rec.get("cdn") and not cfg.is_excluded(hip):
+                non_cdn_ips.add(hip)
+            if isinstance(rec.get("tech"), list):
+                techs.update(str(t) for t in rec["tech"] if t)
+
+    save_unique(live_urls, out_dir / "live-urls.txt", cfg.dirs["diffs"] / "new-http.txt")
+    write_fresh_unique(urls_200, out_dir / "live-200.txt")
+    write_fresh_unique(live_hosts, out_dir / "live-hosts.txt")
+    write_fresh_unique(techs, cfg.dirs["07_technologies"] / "httpx-technologies.txt")
+    if non_cdn_ips and not (cfg.dirs["03_ips"] / "cdncheck.jsonl").exists():
+        save_unique(non_cdn_ips, cfg.dirs["03_ips"] / "non-cdn-ips.txt")
+
+    priority_re = re.compile(
+        r"sql|delete|erase|old|teste|adm|sec|interno|api|test|prod|private|secret|"
+        r"git|login|admin|staging|dev|jira|intranet|vip|portal|register|pass|reset|"
+        r"auth|oauth|sso|graphql|swagger|kibana|grafana|jenkins|gitlab",
+        re.I,
+    )
+    urgent = [u for u in sorted(live_urls) if priority_re.search(u)]
+    write_fresh_unique(urgent, out_dir / "urgent-priorities.txt")
+    logger.log(f"[06_http] URLs vivas: {len(live_urls)} | HTTP 200: {len(urls_200)} | Prioritarios: {len(urgent)}")
+
+    # Captura de screenshots (gowitness v3 ou v2)
+    if live_urls and command_exists("gowitness"):
+        sdir = out_dir / "screenshots"
+        sdir.mkdir(parents=True, exist_ok=True)
+        probe = subprocess.run(["gowitness", "scan", "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if probe.returncode == 0:
+            gw_cmd = [
+                "gowitness", "scan", "file", "-f", str(out_dir / "live-urls.txt"),
+                "--screenshot-path", str(sdir), "--threads", "4", "--timeout", "15",
+                "--write-db", "--write-db-uri", f"sqlite://{sdir / 'gowitness.sqlite3'}",
+            ]
+        else:
+            gw_cmd = ["gowitness", "file", "-f", str(out_dir / "live-urls.txt"), "-P", str(sdir), "--threads", "4", "--timeout", "15"]
+        run_cmd(cfg, ckpt, logger, stage, "gowitness", gw_cmd, timeout=3600)
+
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 07 — WAF & TECHNOLOGY FINGERPRINTING
+# ============================================================
+
+
+def stage_07_technologies(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "07_technologies"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("07 — WAF & TECHNOLOGY FINGERPRINTING")
+    out_dir = cfg.dirs[stage]
+    live_urls_file = cfg.dirs["06_http"] / "live-urls.txt"
+    live_urls = read_lines(live_urls_file)
+
+    if command_exists("wafw00f"):
+        if live_urls:
+            run_cmd(
+                cfg, ckpt, logger, stage, "wafw00f",
+                ["wafw00f", "-i", str(live_urls_file), "-o", str(out_dir / "wafw00f.json"), "-f", "json"],
+                timeout=1800,
             )
+        else:
+            run_cmd(
+                cfg, ckpt, logger, stage, "wafw00f-root",
+                ["wafw00f", "-a", f"https://{cfg.target}"],
+                output_file=out_dir / "wafw00f-root.txt", timeout=300,
+            )
+
+    if cfg.profile == "deep" and live_urls and command_exists("whatweb"):
+        ww_dir = out_dir / "whatweb"
+        ww_dir.mkdir(parents=True, exist_ok=True)
+        tasks: list[Callable[[], None]] = []
+        for idx, url in enumerate(live_urls[:100], start=1):
+            slug = safe_name(url)
+            def _make(u: str = url, i: int = idx, s: str = slug) -> None:
+                run_cmd(cfg, ckpt, logger, stage, f"whatweb-{i}", ["whatweb", "-a", "1", u], output_file=ww_dir / f"{s}.txt", timeout=120)
+            tasks.append(_make)
+        run_tasks_parallel(cfg, tasks)
+
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 08 — PARALLEL URL DISCOVERY, DEDUPLICATION (URO) & GF
+# ============================================================
+
+
+def stage_08_urls(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "08_urls"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("08 — URL DISCOVERY, URO & GF CLASSIFICATION")
+    out_dir = cfg.dirs[stage]
+
+    live_urls_file = cfg.dirs["06_http"] / "live-urls.txt"
+    live_hosts_file = cfg.dirs["06_http"] / "live-hosts.txt"
+    resolved_file = cfg.dirs["02_dns"] / "resolved-hosts.txt"
+    if not resolved_file.exists() or count_lines(resolved_file) == 0:
+        resolved_file = cfg.dirs["01_subdomains"] / "all-subdomains.txt"
+
+    collected: set[str] = set(read_lines(live_urls_file))
+    url_lock = threading.Lock()
+
+    def add_urls(items: Iterable[str]) -> None:
+        clean = {u.strip() for u in items if u.strip().startswith(("http://", "https://")) and not cfg.is_excluded(u)}
+        if clean:
+            with url_lock:
+                collected.update(clean)
+
+    def task_katana() -> None:
+        if not live_urls_file.exists() or count_lines(live_urls_file) == 0:
+            return
+        k_jsonl = out_dir / "katana.jsonl"
+        run_cmd(
+            cfg, ckpt, logger, stage, "katana",
+            [
+                "katana", "-list", str(live_urls_file),
+                "-d", "3", "-jc", "-jsl", "-kf", "all", "-fx",
+                "-ef", "png,jpg,jpeg,gif,css,woff,woff2,ttf,svg,ico",
+                "-c", "10", "-p", "4", "-rl", str(cfg.rate_limit),
+                "-timeout", "10", "-retry", "1", "-j", "-silent", "-duc",
+                "-o", str(k_jsonl),
+            ],
+            timeout=3600,
+        )
+        k_urls: set[str] = set()
+        if k_jsonl.exists():
+            for line in read_lines(k_jsonl):
+                try:
+                    rec = json.loads(line)
+                    ep = (rec.get("request") or {}).get("endpoint") or rec.get("endpoint") or ""
+                    if isinstance(ep, str) and ep.startswith(("http://", "https://")):
+                        k_urls.add(ep)
+                except json.JSONDecodeError:
+                    k_urls.update(URL_RE.findall(line))
+        write_fresh_unique(k_urls, out_dir / "katana.urls.txt")
+        add_urls(k_urls)
+
+    def task_gau() -> None:
+        if not resolved_file.exists() or count_lines(resolved_file) == 0:
+            return
+        gau_out = out_dir / "gau.txt"
+        _, out = run_cmd(
+            cfg, ckpt, logger, stage, "gau",
+            ["gau", "--threads", "5", "--timeout", "30", "--retries", "2", "--subs"],
+            output_file=gau_out, stdin_file=resolved_file, timeout=3600,
+        )
+        add_urls(clean_lines(out) or read_lines(gau_out))
+
+    def task_wayback() -> None:
+        if not resolved_file.exists() or count_lines(resolved_file) == 0:
+            return
+        wb_out = out_dir / "waybackurls.txt"
+        _, out = run_cmd(
+            cfg, ckpt, logger, stage, "waybackurls",
+            ["waybackurls"],
+            output_file=wb_out, stdin_file=resolved_file, timeout=3600,
+        )
+        add_urls(clean_lines(out) or read_lines(wb_out))
+
+    def task_gospider() -> None:
+        if not live_urls_file.exists() or count_lines(live_urls_file) == 0:
+            return
+        gs_dir = out_dir / "gospider"
+        gs_dir.mkdir(parents=True, exist_ok=True)
+        run_cmd(
+            cfg, ckpt, logger, stage, "gospider",
+            ["gospider", "-S", str(live_urls_file), "-o", str(gs_dir), "-c", "5", "-t", "5", "-d", "2", "--other-source", "--sitemap", "-q"],
+            timeout=3600,
+        )
+        gs_urls: set[str] = set()
+        for f in gs_dir.rglob("*"):
+            if f.is_file():
+                gs_urls.update(URL_RE.findall(f.read_text(encoding="utf-8", errors="ignore")))
+        write_fresh_unique(gs_urls, out_dir / "gospider.urls.txt")
+        add_urls(gs_urls)
+
+    def task_urlfinder() -> None:
+        if not live_hosts_file.exists() or count_lines(live_hosts_file) == 0 or not command_exists("urlfinder"):
+            return
+        uf_out = out_dir / "urlfinder.txt"
+        _, out = run_cmd(
+            cfg, ckpt, logger, stage, "urlfinder",
+            ["urlfinder", "-list", str(live_hosts_file), "-silent"],
+            output_file=uf_out, timeout=2400,
+        )
+        add_urls(clean_lines(out) or read_lines(uf_out))
+
+    def task_hakrawler() -> None:
+        if not live_urls_file.exists() or count_lines(live_urls_file) == 0 or not command_exists("hakrawler"):
+            return
+        hk_out = out_dir / "hakrawler.txt"
+        _, out = run_cmd(
+            cfg, ckpt, logger, stage, "hakrawler",
+            ["hakrawler", "-d", "2", "-u"],
+            output_file=hk_out, stdin_file=live_urls_file, timeout=2400,
+        )
+        hk_urls = URL_RE.findall(out or (hk_out.read_text(encoding="utf-8", errors="ignore") if hk_out.exists() else ""))
+        add_urls(hk_urls)
+
+    def task_paramspider() -> None:
+        domains = read_lines(resolved_file)[:100]
+        if not domains:
+            return
+        ps_out = out_dir / "paramspider.txt"
+        ps_urls: set[str] = set()
+        if command_exists("paramspider"):
+            ps_dir = out_dir / "paramspider_work"
+            ps_dir.mkdir(parents=True, exist_ok=True)
+            for idx, d in enumerate(domains, start=1):
+                if STOP_EVENT.is_set():
+                    break
+                _, out = run_cmd(
+                    cfg, ckpt, logger, stage, f"paramspider-{idx}",
+                    ["paramspider", "-d", d],
+                    cwd=ps_dir, timeout=300, stream_output=False,
+                )
+                ps_urls.update(URL_RE.findall(out))
+            res_dir = ps_dir / "results"
+            if res_dir.is_dir():
+                for rf in res_dir.glob("*.txt"):
+                    ps_urls.update(URL_RE.findall(rf.read_text(encoding="utf-8", errors="ignore")))
+        else:
+            py_cand = next(
+                (p for p in (SCRIPT_DIR / "paramspider.py", SCRIPT_DIR / "ParamSpider/paramspider.py", SCRIPT_DIR / "ParamSpider/main.py") if p.is_file()),
+                None,
+            )
+            if not py_cand:
+                return
+            for idx, d in enumerate(domains, start=1):
+                if STOP_EVENT.is_set():
+                    break
+                _, out = run_cmd(
+                    cfg, ckpt, logger, stage, f"paramspider-{idx}",
+                    [sys.executable, str(py_cand), "-d", d, "-l", "high"],
+                    timeout=300, stream_output=False,
+                )
+                ps_urls.update(URL_RE.findall(out))
+        write_fresh_unique(ps_urls, ps_out)
+        add_urls(ps_urls)
+
+    run_tasks_parallel(
+        cfg,
+        [task_katana, task_gau, task_wayback, task_gospider, task_urlfinder, task_hakrawler, task_paramspider],
+    )
+    if STOP_EVENT.is_set():
+        return
+
+    all_urls_file = out_dir / "all-urls.txt"
+    saved_urls = save_unique(collected, all_urls_file, cfg.dirs["diffs"] / "new-urls.txt")
+
+    unique_urls_file = out_dir / "all-urls-unique.txt"
+    if saved_urls and command_exists("uro"):
+        run_cmd(
+            cfg, ckpt, logger, stage, "uro",
+            ["uro"],
+            output_file=unique_urls_file, stdin_file=all_urls_file, timeout=1800,
+        )
+    if not unique_urls_file.exists() or count_lines(unique_urls_file) == 0:
+        write_fresh_unique(saved_urls, unique_urls_file)
+
+    unique_urls = read_lines(unique_urls_file)
+    param_urls = [u for u in unique_urls if "?" in u and "=" in u.split("?", 1)[1]]
+    params_file = out_dir / "params-urls.txt"
+    write_fresh_unique(param_urls, params_file)
+
+    if param_urls and command_exists("qsreplace"):
+        run_cmd(
+            cfg, ckpt, logger, stage, "qsreplace",
+            ["qsreplace", "FUZZ"],
+            output_file=out_dir / "params-normalized.txt", stdin_file=params_file, timeout=600,
+        )
+
+    if unique_urls and command_exists("unfurl"):
+        run_cmd(cfg, ckpt, logger, stage, "unfurl-paths", ["unfurl", "paths"], output_file=out_dir / "unfurl-paths.txt", stdin_file=unique_urls_file, timeout=600)
+        run_cmd(cfg, ckpt, logger, stage, "unfurl-keypairs", ["unfurl", "keypairs"], output_file=out_dir / "unfurl-keypairs.txt", stdin_file=unique_urls_file, timeout=600)
+
+    if unique_urls and command_exists("gf"):
+        gf_dir = cfg.dirs["11_gf"]
+        for pat in ("xss", "sqli", "ssrf", "lfi", "redirect", "idor", "rce", "debug_logic", "s3-buckets", "aws-keys"):
+            out_gf = gf_dir / f"{pat}.txt"
+            run_cmd(
+                cfg, ckpt, logger, stage, f"gf-{pat}",
+                ["gf", pat],
+                output_file=out_gf, stdin_file=unique_urls_file, timeout=300, stream_output=False, accept_nonzero=True,
+            )
+            if out_gf.exists() and count_lines(out_gf) == 0:
+                out_gf.unlink(missing_ok=True)
+
+    logger.log(f"[08_urls] URLs totais: {len(saved_urls)} | Unicas (uro): {len(unique_urls)} | Com parametros: {len(param_urls)}")
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 09 — JAVASCRIPT COLLECTION, DOWNLOAD & AST LINK EXTRACTION
+# ============================================================
+
+
+def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "09_js"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("09 — JAVASCRIPT COLLECTION & AST ANALYSIS")
+    out_dir = cfg.dirs[stage]
+    js_files_dir = cfg.dirs["09_js_files"]
+
+    js_re = re.compile(r"\.(?:m?js|js\.map)(?:\?|$)", re.I)
+    urls_src = read_lines(cfg.dirs["08_urls"] / "all-urls-unique.txt") or read_lines(cfg.dirs["08_urls"] / "all-urls.txt")
+    js_candidates: set[str] = {u for u in urls_src if js_re.search(u) and not cfg.is_excluded(u)}
+
+    live_urls_file = cfg.dirs["06_http"] / "live-urls.txt"
+    if command_exists("subjs") and live_urls_file.exists() and count_lines(live_urls_file) > 0:
+        subjs_out = out_dir / "subjs.txt"
+        _, out = run_cmd(
+            cfg, ckpt, logger, stage, "subjs",
+            ["subjs", "-i", str(live_urls_file)],
+            output_file=subjs_out, timeout=1800,
+        )
+        for u in clean_lines(out) or read_lines(subjs_out):
+            if u.startswith(("http://", "https://")) and not cfg.is_excluded(u):
+                js_candidates.add(u)
+
+    cand_file = out_dir / "js-candidates.txt"
+    write_fresh_unique(js_candidates, cand_file)
+    if not js_candidates:
+        logger.log("[09_js] Nenhuma URL JS encontrada.")
+        ckpt.mark_stage(stage, "DONE")
+        return
+
+    live_js_file = out_dir / "js-urls-live.txt"
+    if command_exists("httpx"):
+        raw_live = out_dir / "js-live-raw.txt"
+        run_cmd(
+            cfg, ckpt, logger, stage, "js-httpx",
+            [
+                "httpx", "-l", str(cand_file), "-mc", "200", "-silent",
+                "-timeout", "10", "-retries", "1", "-threads", str(cfg.threads),
+                "-rl", str(cfg.rate_limit), "-no-color", "-duc", "-o", str(raw_live),
+            ],
+            timeout=1800,
+        )
+        live_js = read_lines(raw_live) or sorted(js_candidates)
+    else:
+        live_js = sorted(js_candidates)
+
+    save_unique(live_js, live_js_file, cfg.dirs["diffs"] / "new-js.txt")
+    logger.log(f"[09_js] URLs JS ativas: {len(live_js)} (baixando ate {cfg.max_js_files})")
+
+    # Download paralelo controlado com manifesto (arquivo -> URL original)
+    manifest_file = js_files_dir / "manifest.tsv"
+    existing_manifest: dict[str, str] = {}
+    if manifest_file.exists():
+        for line in read_lines(manifest_file):
+            parts = line.split("\t", 1)
+            if len(parts) == 2:
+                existing_manifest[parts[0]] = parts[1]
+
+    def _fetch_one(url: str) -> Optional[tuple[str, str]]:
+        if STOP_EVENT.is_set():
+            return None
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+        ext = ".js.map" if re.search(r"\.map(?:\?|$)", url, re.I) else ".js"
+        fname = f"{digest}{ext}"
+        dest = js_files_dir / fname
+        if dest.exists() and dest.stat().st_size > 0:
+            return fname, url
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = resp.read(cfg.max_js_bytes + 1)
+                if not data or len(data) > cfg.max_js_bytes:
+                    return None
+                dest.write_bytes(data)
+            return fname, url
+        except Exception:
+            return None
+
+    to_fetch = live_js[: cfg.max_js_files]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, max(2, cfg.jobs * 2))) as pool:
+        for res in pool.map(_fetch_one, to_fetch):
+            if res:
+                existing_manifest[res[0]] = res[1]
+
+    write_text(
+        manifest_file,
+        "".join(f"{k}\t{v}\n" for k, v in sorted(existing_manifest.items())),
+    )
+    local_js = sorted(p for p in js_files_dir.iterdir() if p.is_file() and p.suffix in (".js", ".map"))
+    logger.log(f"[09_js] Arquivos JS baixados localmente: {len(local_js)}")
+
+    # jsluice urls (BishopFox AST): extrai rotas/endpoints com menos falsos positivos
+    if local_js and command_exists("jsluice"):
+        jsluice_out = out_dir / "jsluice-urls.jsonl"
+        all_lines: list[str] = []
+        batch_size = 50
+        for idx in range(0, len(local_js), batch_size):
+            if STOP_EVENT.is_set():
+                break
+            batch = [str(p) for p in local_js[idx : idx + batch_size]]
+            _, out = run_cmd(
+                cfg, ckpt, logger, stage, f"jsluice-urls-{idx // batch_size + 1}",
+                ["jsluice", "urls", *batch],
+                timeout=600, stream_output=False, accept_nonzero=True,
+            )
+            if out:
+                all_lines.extend(out.splitlines())
+        if all_lines:
+            write_text(jsluice_out, "\n".join(all_lines) + "\n")
+            endpoints: set[str] = set()
+            inscope_urls: set[str] = set()
+            for line in all_lines:
+                try:
+                    rec = json.loads(line)
+                    u = str(rec.get("url") or "").strip()
+                    if u:
+                        endpoints.add(u)
+                        if u.startswith(("http://", "https://")) and cfg.target in u.lower() and not cfg.is_excluded(u):
+                            inscope_urls.add(u)
+                except json.JSONDecodeError:
+                    continue
+            write_fresh_unique(endpoints, out_dir / "jsluice-endpoints.txt")
+            if inscope_urls:
+                save_unique(inscope_urls, cfg.dirs["08_urls"] / "all-urls.txt", cfg.dirs["diffs"] / "new-urls.txt")
+
+    # xnLinkFinder: extrai rotas e parametros diretamente dos JS baixados
+    xnlf_cmd: list[str] = []
+    if command_exists("xnLinkFinder"):
+        xnlf_cmd = ["xnLinkFinder"]
+    elif (SCRIPT_DIR / "xnLinkFinder.py").is_file():
+        xnlf_cmd = [sys.executable, str(SCRIPT_DIR / "xnLinkFinder.py")]
+    if local_js and xnlf_cmd:
+        run_cmd(
+            cfg, ckpt, logger, stage, "xnLinkFinder",
+            [
+                *xnlf_cmd, "-i", str(js_files_dir), "-sf", cfg.target,
+                "-o", str(out_dir / "xnlinkfinder-links.txt"),
+                "-op", str(out_dir / "xnlinkfinder-params.txt"),
+            ],
+            timeout=1800,
+        )
+
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 10 — SECRET EXPOSURE AUDIT (8 ENGINES)
+# ============================================================
+
+
+def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "10_secrets"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("10 — SECRET EXPOSURE AUDIT (8 SCANNERS)")
+    out_dir = cfg.dirs[stage]
+    js_files_dir = cfg.dirs["09_js_files"]
+    js_urls_file = cfg.dirs["09_js"] / "js-urls-live.txt"
+    local_js = sorted(p for p in js_files_dir.iterdir() if p.is_file() and p.suffix in (".js", ".map")) if js_files_dir.is_dir() else []
+
+    if not local_js and (not js_urls_file.exists() or count_lines(js_urls_file) == 0):
+        logger.log("[10_secrets] Sem arquivos JS locais ou URLs JS (execute 09_js primeiro).")
+        ckpt.mark_stage(stage, "DONE")
+        return
+
+    # 1. Gitleaks (dir v8.19+ ou fallback detect --no-git)
+    gl_out = out_dir / "gitleaks.json"
+    if local_js and command_exists("gitleaks"):
+        probe = subprocess.run(["gitleaks", "dir", "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if probe.returncode == 0:
+            gl_cmd = [
+                "gitleaks", "dir", str(js_files_dir),
+                "--report-format", "json", "--report-path", str(gl_out),
+                "--exit-code", "0", "--no-banner", "--no-color",
+            ]
+        else:
+            gl_cmd = [
+                "gitleaks", "detect", "--no-git", "--source", str(js_files_dir),
+                "--report-format", "json", "--report-path", str(gl_out),
+                "--exit-code", "0", "--no-banner", "--no-color",
+            ]
+        run_cmd(cfg, ckpt, logger, stage, "gitleaks", gl_cmd, timeout=1800, accept_nonzero=True)
+
+    # 2. detect-secrets (Yelp - scan --all-files)
+    ds_out = out_dir / "detect-secrets.json"
+    if local_js and command_exists("detect-secrets"):
+        run_cmd(
+            cfg, ckpt, logger, stage, "detect-secrets",
+            ["detect-secrets", "scan", "--all-files", str(js_files_dir)],
+            output_file=ds_out, timeout=1800, accept_nonzero=True,
+        )
+
+    # 3. Kingfisher (MongoDB secret scanner)
+    kf_out = out_dir / "kingfisher.jsonl"
+    if local_js and command_exists("kingfisher"):
+        kf_cmd = ["kingfisher", "scan", str(js_files_dir), "--format", "jsonl", "--no-update-check"]
+        if not cfg.kingfisher_validate:
+            kf_cmd.append("--no-validate")
+        run_cmd(cfg, ckpt, logger, stage, "kingfisher", kf_cmd, output_file=kf_out, timeout=1800, accept_nonzero=True)
+
+    # 4. GitGuardian CLI (ggshield)
+    gg_out = out_dir / "ggshield.json"
+    if local_js and command_exists("ggshield"):
+        has_auth = bool(os.environ.get("GITGUARDIAN_API_KEY"))
+        if not has_auth:
+            auth_check = subprocess.run(["ggshield", "auth", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            has_auth = auth_check.returncode == 0
+        if has_auth:
+            run_cmd(
+                cfg, ckpt, logger, stage, "ggshield",
+                ["ggshield", "secret", "scan", "path", "--recursive", "--yes", "--json", "--output", str(gg_out), str(js_files_dir)],
+                timeout=1800, accept_nonzero=True,
+            )
+        else:
+            logger.log("[SKIP] [10_secrets/ggshield] GITGUARDIAN_API_KEY ausente e sessao nao autenticada.")
+
+    # 5. TruffleHog (filesystem)
+    th_out = out_dir / "trufflehog.jsonl"
+    if local_js and command_exists("trufflehog"):
+        th_cmd = ["trufflehog", "filesystem", str(js_files_dir), "--json"]
+        if not cfg.trufflehog_verify:
+            th_cmd.append("--no-verification")
+        run_cmd(cfg, ckpt, logger, stage, "trufflehog", th_cmd, output_file=th_out, timeout=1800, accept_nonzero=True)
+
+    # 6. SecretFinder (arquivos JS locais com -o cli)
+    sf_out = out_dir / "secretfinder.txt"
+    sf_cmd: list[str] = []
+    if command_exists("SecretFinder"):
+        sf_cmd = ["SecretFinder"]
+    elif command_exists("secretfinder"):
+        sf_cmd = ["secretfinder"]
+    else:
+        for cand in (SCRIPT_DIR / "SecretFinder.py", SCRIPT_DIR / "SecretFinder" / "SecretFinder.py"):
+            if cand.is_file():
+                sf_cmd = [find_repo_python("SecretFinder"), str(cand)]
+                break
+    if local_js and sf_cmd:
+        if not cfg.force and ckpt.is_tool_done(stage, "secretfinder"):
+            logger.log("[SKIP] [10_secrets/secretfinder] checkpoint DONE")
+        else:
+            ckpt.mark_tool(stage, "secretfinder", "RUNNING")
+            sf_findings: list[str] = []
+            for jf in local_js:
+                if STOP_EVENT.is_set():
+                    break
+                try:
+                    proc = subprocess.run(
+                        [*sf_cmd, "-i", str(jf), "-o", "cli"],
+                        capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=60,
+                    )
+                    lines = [strip_ansi(l).strip() for l in proc.stdout.splitlines() if l.strip()]
+                    if lines:
+                        sf_findings.append(f"=== {jf.name} ===")
+                        sf_findings.extend(lines)
+                except Exception:
+                    continue
+            if sf_findings:
+                write_text(sf_out, "\n".join(sf_findings) + "\n")
+            ckpt.mark_tool(stage, "secretfinder", "DONE", output=sf_out)
+            logger.log(f"[DONE] [10_secrets/secretfinder] ({len(sf_findings)} linhas)")
+
+    # 7. Mantra (Go scanner sobre lista de URLs JS via stdin)
+    mantra_out = out_dir / "mantra.txt"
+    if command_exists("mantra") and js_urls_file.exists() and count_lines(js_urls_file) > 0:
+        _, out = run_cmd(
+            cfg, ckpt, logger, stage, "mantra",
+            ["mantra"],
+            output_file=mantra_out, stdin_file=js_urls_file, timeout=1800, accept_nonzero=True,
+        )
+        if mantra_out.exists():
+            cleaned = [l for l in read_lines(mantra_out) if not l.startswith("[INF]")]
+            write_text(mantra_out, "\n".join(cleaned) + ("\n" if cleaned else ""))
+
+    # 8. jsluice secrets (BishopFox AST)
+    jsl_sec_out = out_dir / "jsluice-secrets.jsonl"
+    if local_js and command_exists("jsluice"):
+        sec_lines: list[str] = []
+        batch_size = 50
+        for idx in range(0, len(local_js), batch_size):
+            if STOP_EVENT.is_set():
+                break
+            batch = [str(p) for p in local_js[idx : idx + batch_size]]
+            _, out = run_cmd(
+                cfg, ckpt, logger, stage, f"jsluice-secrets-{idx // batch_size + 1}",
+                ["jsluice", "secrets", *batch],
+                timeout=600, stream_output=False, accept_nonzero=True,
+            )
+            if out:
+                sec_lines.extend(out.splitlines())
+        if sec_lines:
+            write_text(jsl_sec_out, "\n".join(sec_lines) + "\n")
+
+    # Resumo estruturado em Markdown com contagem nativa em Python
+    def _count_gitleaks(p: Path) -> int:
+        if not p.exists():
+            return 0
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            return len(data) if isinstance(data, list) else 0
+        except Exception:
+            return 0
+
+    def _count_detect_secrets(p: Path) -> int:
+        if not p.exists():
+            return 0
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            return sum(len(v) for v in (data.get("results") or {}).values() if isinstance(v, list))
+        except Exception:
+            return 0
+
+    def _count_ggshield(p: Path) -> int:
+        if not p.exists():
+            return 0
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if "total_incidents" in data:
+                return int(data["total_incidents"])
+            return sum(int(e.get("total_incidents", 0)) for e in data.get("entities_with_incidents", []))
+        except Exception:
+            return 0
+
+    summary_rows = [
+        ("Gitleaks", _count_gitleaks(gl_out), gl_out.name),
+        ("detect-secrets", _count_detect_secrets(ds_out), ds_out.name),
+        ("Kingfisher", count_lines(kf_out), kf_out.name),
+        ("GitGuardian (ggshield)", _count_ggshield(gg_out), gg_out.name),
+        ("TruffleHog", count_lines(th_out), th_out.name),
+        ("SecretFinder", count_lines(sf_out), sf_out.name),
+        ("Mantra", count_lines(mantra_out), mantra_out.name),
+        ("jsluice secrets", count_lines(jsl_sec_out), jsl_sec_out.name),
+    ]
+    md = [
+        f"# Secrets Audit Summary — `{cfg.target}`",
+        "",
+        f"- Gerado em: `{now_str()}`",
+        f"- Arquivos JS analisados localmente: `{len(local_js)}`",
+        f"- Mapa arquivo -> URL: `{js_files_dir / 'manifest.tsv'}`",
+        "",
+        "| Scanner | Findings / Linhas | Arquivo |",
+        "|---|---:|---|",
+    ]
+    for name, cnt, fname in summary_rows:
+        md.append(f"| {name} | {cnt} | `{fname}` |")
+    write_text(out_dir / "SECRETS_SUMMARY.md", "\n".join(md) + "\n")
+    logger.log(f"[10_secrets] Resumo salvo em: {out_dir / 'SECRETS_SUMMARY.md'}")
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 11 — ENDPOINTS, API BASES & PARAMETER DISCOVERY
+# ============================================================
+
+
+def stage_11_endpoints(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "11_endpoints"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("11 — ENDPOINTS, API BASES & PARAMETERS")
+    out_dir = cfg.dirs[stage]
+
+    urls = read_lines(cfg.dirs["08_urls"] / "all-urls-unique.txt") or read_lines(cfg.dirs["08_urls"] / "all-urls.txt")
+    endpoints: set[str] = set()
+    api_candidates: set[str] = set()
+    api_bases: set[str] = set()
+    api_markers = ("/api", "/graphql", "/swagger", "/openapi", "/v1/", "/v2/", "/v3/", ".json", ".yaml", ".yml", ".xml")
+
+    for url in urls:
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except ValueError:
+            continue
+        if parsed.path and parsed.path != "/":
+            endpoints.add(parsed.path)
+        low = url.lower()
+        if any(m in low for m in api_markers):
+            api_candidates.add(url)
+            base = extract_base_url(url)
+            if base and not cfg.is_excluded(base):
+                api_bases.add(base)
+
+    # Inclui endpoints descobertos via jsluice / xnLinkFinder
+    for extra in (cfg.dirs["09_js"] / "jsluice-endpoints.txt", cfg.dirs["09_js"] / "xnlinkfinder-links.txt"):
+        endpoints.update(read_lines(extra))
+
+    write_fresh_unique(endpoints, out_dir / "endpoints.txt")
+    write_fresh_unique(api_candidates, out_dir / "api-candidates.txt")
+    api_bases_file = out_dir / "api-bases.txt"
+    write_fresh_unique(api_bases, api_bases_file)
+
+    # Consolida nomes de parametros (unfurl + xnLinkFinder)
+    param_names: set[str] = set()
+    for kp in read_lines(cfg.dirs["08_urls"] / "unfurl-keypairs.txt"):
+        name = kp.split("=", 1)[0].strip()
+        if name:
+            param_names.add(name)
+    param_names.update(read_lines(cfg.dirs["09_js"] / "xnlinkfinder-params.txt"))
+    write_fresh_unique(param_names, out_dir / "param-names.txt")
+
+    if cfg.profile != "fast" and command_exists("arjun"):
+        targets = read_lines(api_bases_file) or read_lines(cfg.dirs["06_http"] / "live-urls.txt")
+        if targets:
+            arjun_in = out_dir / "arjun-targets.txt"
+            write_fresh_unique(targets[:50], arjun_in)
+            run_cmd(
+                cfg, ckpt, logger, stage, "arjun",
+                ["arjun", "-i", str(arjun_in), "-oJ", str(out_dir / "arjun.json"), "-t", "5"],
+                timeout=2400,
+            )
+
+    logger.log(
+        f"[11_endpoints] Endpoints: {len(endpoints)} | API bases: {len(api_bases)} | Param names: {len(param_names)}"
+    )
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 12 — SENSITIVE FILES (.GIT/.ENV LIVE CHECK) & CONTENT DISCOVERY
+# ============================================================
+
+
+def stage_12_files_dirs(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "12_files_dirs"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("12 — EXPOSED CONFIG CHECK & CONTENT DISCOVERY")
+    out_dir = cfg.dirs[stage]
+
+    live_urls = read_lines(cfg.dirs["06_http"] / "live-urls.txt")
+    bases = sorted({b for u in live_urls if (b := extract_base_url(u))})
+    urls = read_lines(cfg.dirs["08_urls"] / "all-urls-unique.txt") or read_lines(cfg.dirs["08_urls"] / "all-urls.txt")
+
+    interesting_exts = (
+        ".js", ".json", ".xml", ".yaml", ".yml", ".txt", ".csv", ".pdf",
+        ".zip", ".tar", ".gz", ".tgz", ".bak", ".old", ".backup", ".conf",
+        ".config", ".env", ".map", ".sql", ".log", ".ini", ".toml",
+    )
+    interesting = [u for u in urls if u.lower().split("?", 1)[0].endswith(interesting_exts)]
+    write_fresh_unique(interesting, out_dir / "interesting-files.txt")
+
+    # Candidatos .git / .env validados ao vivo com httpx (corrige a versao antiga que nao testava!)
+    sensitive_paths = (
+        ".git/HEAD", ".git/config", ".gitignore",
+        ".env", ".env.local", ".env.production", ".env.staging",
+        ".env.backup", ".env.bak", ".env.example",
+        "swagger.json", "openapi.json", "robots.txt", "sitemap.xml",
+    )
+    probe_urls = [f"{base}/{p}" for base in bases for p in sensitive_paths]
+    probe_in = out_dir / "sensitive-candidates.txt"
+    write_fresh_unique(probe_urls, probe_in)
+    if probe_urls and command_exists("httpx"):
+        probe_jsonl = out_dir / "sensitive-live.jsonl"
+        run_cmd(
+            cfg, ckpt, logger, stage, "httpx-sensitive-files",
+            [
+                "httpx", "-l", str(probe_in), "-mc", "200,403", "-json", "-sc", "-cl", "-ct",
+                "-timeout", "8", "-retries", "1", "-threads", str(cfg.threads),
+                "-rl", str(cfg.rate_limit), "-no-color", "-duc", "-o", str(probe_jsonl),
+            ],
+            timeout=1800,
+        )
+        exposed: list[str] = []
+        if probe_jsonl.exists():
+            for line in read_lines(probe_jsonl):
+                try:
+                    rec = json.loads(line)
+                    sc = rec.get("status_code")
+                    cl = rec.get("content_length", 0)
+                    u = rec.get("url", "")
+                    if u:
+                        exposed.append(f"[{sc}] ({cl}B) {u}")
+                except json.JSONDecodeError:
+                    continue
+        write_fresh_unique(exposed, out_dir / "sensitive-live.txt")
+        logger.log(f"[12_files_dirs] Arquivos sensiveis respondendo (200/403): {len(exposed)}")
+
+    # Descoberta focada de rotas (1 motor eficiente com auto-calibracao -ac; sem 4x redundancia)
+    wordlists = resolve_wordlists(cfg)
+    wl_pool = wordlists["api"] or wordlists["web"]
+    api_bases = read_lines(cfg.dirs["11_endpoints"] / "api-bases.txt") or bases
+    max_targets = 30 if cfg.profile == "deep" else (10 if cfg.profile == "standard" else 5)
+    selected_targets = api_bases[:max_targets]
+
+    if selected_targets and wl_pool:
+        wl = wl_pool[0]
+        if command_exists("ffuf"):
+            ffuf_dir = out_dir / "ffuf"
+            ffuf_dir.mkdir(parents=True, exist_ok=True)
+            for idx, base in enumerate(selected_targets, start=1):
+                if STOP_EVENT.is_set():
+                    break
+                slug = safe_name(base)
+                run_cmd(
+                    cfg, ckpt, logger, stage, f"ffuf-{idx}",
+                    [
+                        "ffuf", "-u", f"{base}/FUZZ", "-w", str(wl), "-ac",
+                        "-mc", "200,201,204,301,302,401,403,405",
+                        "-t", str(min(cfg.threads, 30)), "-rate", str(cfg.rate_limit),
+                        "-s", "-of", "json", "-o", str(ffuf_dir / f"{slug}.json"),
+                    ],
+                    timeout=1800,
+                )
+        elif command_exists("dirsearch"):
+            ds_in = out_dir / "dirsearch-targets.txt"
+            write_fresh_unique(selected_targets, ds_in)
+            run_cmd(
+                cfg, ckpt, logger, stage, "dirsearch",
+                [
+                    "dirsearch", "-l", str(ds_in), "-w", str(wl),
+                    "-f", "-i", "200,201,401,403", "-e", "json", "-t", "20",
+                    "--format", "plain", "-o", str(out_dir / "dirsearch.txt"),
+                ],
+                timeout=3600,
+            )
+
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 13 — EXPOSURE, TAKEOVER & MISCONFIGURATION AUDIT
+# ============================================================
+
+
+def stage_13_vulnerabilities(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "13_vulnerabilities"
+    if not cfg.force and ckpt.is_stage_done(stage):
+        logger.log(f"[SKIP] {stage} ja concluida")
+        return
+    logger.banner("13 — TAKEOVER, NUCLEI & EXPOSURE AUDIT")
+    out_dir = cfg.dirs[stage]
+
+    # 1. Subdomain Takeover (subzy + takeover.py sobre CNAMEs / subdominios)
+    cname_file = cfg.dirs["02_dns"] / "cname-hosts.txt"
+    takeover_in = cname_file if cname_file.exists() and count_lines(cname_file) > 0 else cfg.dirs["01_subdomains"] / "all-subdomains.txt"
+    if takeover_in.exists() and count_lines(takeover_in) > 0:
+        if command_exists("subzy"):
+            run_cmd(
+                cfg, ckpt, logger, stage, "subzy",
+                ["subzy", "run", "--targets", str(takeover_in), "--hide_fails", "--https", "--concurrency", "20", "--timeout", "10"],
+                output_file=out_dir / "subzy.txt", timeout=1800, accept_nonzero=True,
+            )
+        tk_script = next((p for p in (SCRIPT_DIR / "takeover.py", SCRIPT_DIR / "takeover" / "takeover.py") if p.is_file()), None)
+        if tk_script:
+            run_cmd(
+                cfg, ckpt, logger, stage, "takeover-py",
+                [find_repo_python("takeover"), str(tk_script), "-l", str(takeover_in), "-o", str(out_dir / "takeover.txt"), "-T", "3", "-v"],
+                timeout=1800,
+            )
+
+    # 2. Nuclei (passada focada em exposicao/misconfig + passada -as no perfil deep)
+    live_urls_file = cfg.dirs["06_http"] / "live-urls.txt"
+    if live_urls_file.exists() and count_lines(live_urls_file) > 0 and command_exists("nuclei"):
+        nuc_focused = out_dir / "nuclei-focused.jsonl"
+        nuc_err = out_dir / "nuclei-errors.log"
+        run_cmd(
+            cfg, ckpt, logger, stage, "nuclei-focused",
+            [
+                "nuclei", "-l", str(live_urls_file),
+                "-tags", "exposure,misconfig,panel,takeover,token,default-login,cve,config,backup",
+                "-etags", "dos,fuzz",
+                "-s", "info,low,medium,high,critical,unknown",
+                "-rl", str(cfg.nuclei_rl), "-c", str(cfg.nuclei_conc), "-bs", "10",
+                "-timeout", "10", "-retries", "1", "-stats", "-si", "15", "-duc",
+                "-jsonl", "-o", str(nuc_focused), "-elog", str(nuc_err), "-no-color",
+            ],
+            timeout=7200,
+        )
+        all_jsonl: list[str] = read_lines(nuc_focused)
+        if cfg.profile == "deep" and not STOP_EVENT.is_set():
+            nuc_deep = out_dir / "nuclei-deep.jsonl"
+            run_cmd(
+                cfg, ckpt, logger, stage, "nuclei-deep",
+                [
+                    "nuclei", "-l", str(live_urls_file), "-as", "-etags", "dos,fuzz",
+                    "-s", "low,medium,high,critical,unknown",
+                    "-rl", str(cfg.nuclei_rl), "-c", str(cfg.nuclei_conc), "-bs", "10",
+                    "-timeout", "10", "-retries", "1", "-stats", "-si", "15", "-duc",
+                    "-jsonl", "-o", str(nuc_deep), "-elog", str(nuc_err), "-no-color",
+                ],
+                timeout=10800,
+            )
+            all_jsonl.extend(read_lines(nuc_deep))
+
+        if all_jsonl:
+            merged_jsonl = out_dir / "nuclei.jsonl"
+            write_fresh_unique(all_jsonl, merged_jsonl)
+            tsv_rows: set[str] = set()
+            for line in read_lines(merged_jsonl):
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                matched = str(rec.get("matched-at") or rec.get("host") or "")
+                info = rec.get("info") or {}
+                sev = str(info.get("severity") or "unknown").lower()
+                name = str(info.get("name") or rec.get("template") or "")
+                tid = str(rec.get("template-id") or "")
+                tsv_rows.add(f"{sev}\t{tid}\t{name}\t{matched}")
+            save_unique(tsv_rows, out_dir / "nuclei-findings.tsv", cfg.dirs["diffs"] / "new-nuclei.txt")
+            logger.log(f"[13_vulnerabilities] Nuclei findings unicos: {len(tsv_rows)}")
+
+    # 3. Funil de reflexao em parametros (apenas URLs unicas com query string -> reflexao -> verificacao)
+    params_file = cfg.dirs["08_urls"] / "params-urls.txt"
+    if params_file.exists() and count_lines(params_file) > 0:
+        reflected_urls: set[str] = set()
+        gxss_bin = "Gxss" if command_exists("Gxss") else ("gxss" if command_exists("gxss") else "")
+        if gxss_bin:
+            gx_out = out_dir / "gxss.txt"
+            run_cmd(
+                cfg, ckpt, logger, stage, "gxss",
+                [gxss_bin, "-c", "50", "-o", str(gx_out)],
+                stdin_file=params_file, timeout=1800, accept_nonzero=True,
+            )
+            reflected_urls.update(u for u in read_lines(gx_out) if u.startswith(("http://", "https://")))
+        if command_exists("kxss"):
+            kx_out = out_dir / "kxss.txt"
+            run_cmd(
+                cfg, ckpt, logger, stage, "kxss",
+                ["kxss"],
+                output_file=kx_out, stdin_file=params_file, timeout=1800, accept_nonzero=True,
+            )
+            reflected_urls.update(URL_RE.findall(kx_out.read_text(encoding="utf-8", errors="ignore") if kx_out.exists() else ""))
+
+        if reflected_urls and command_exists("dalfox"):
+            refl_file = out_dir / "reflected-candidates.txt"
+            write_fresh_unique(reflected_urls, refl_file)
+            run_cmd(
+                cfg, ckpt, logger, stage, "dalfox",
+                ["dalfox", "file", str(refl_file), "--silence", "--worker", "5", "--timeout", "10", "--retry", "1", "-o", str(out_dir / "dalfox.txt")],
+                timeout=3600, accept_nonzero=True,
+            )
+
+    # 4. Nikto apenas no perfil deep (limitado a 25 hosts)
+    if cfg.profile == "deep" and command_exists("nikto") and live_urls_file.exists():
+        nikto_dir = out_dir / "nikto"
+        nikto_dir.mkdir(parents=True, exist_ok=True)
+        for idx, url in enumerate(read_lines(live_urls_file)[:25], start=1):
+            if STOP_EVENT.is_set():
+                break
+            run_cmd(cfg, ckpt, logger, stage, f"nikto-{idx}", ["nikto", "-h", url], output_file=nikto_dir / f"{safe_name(url)}.txt", timeout=1800, accept_nonzero=True)
+
+    ckpt.mark_stage(stage, "DONE")
+
+
+# ============================================================
+# 14 — CONSOLIDATED MARKDOWN REPORT
+# ============================================================
+
+
+def stage_14_reports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> None:
+    stage = "14_reports"
+    logger.banner("14 — CONSOLIDATED REPORT")
+    d = cfg.dirs
+    metrics = [
+        ("Subdominios (total)", d["01_subdomains"] / "all-subdomains.txt"),
+        ("Hosts resolvidos (DNS)", d["02_dns"] / "resolved-hosts.txt"),
+        ("Hosts com CNAME", d["02_dns"] / "cname-hosts.txt"),
+        ("IPv4 unicos", d["03_ips"] / "ipv4.txt"),
+        ("IPv4 nao-CDN", d["03_ips"] / "non-cdn-ips.txt"),
+        ("Portas abertas (host:porta)", d["04_ports"] / "open-ports.txt"),
+        ("URLs HTTP vivas", d["06_http"] / "live-urls.txt"),
+        ("URLs HTTP 200", d["06_http"] / "live-200.txt"),
+        ("Ativos prioritarios", d["06_http"] / "urgent-priorities.txt"),
+        ("URLs coletadas (total)", d["08_urls"] / "all-urls.txt"),
+        ("URLs unicas (uro)", d["08_urls"] / "all-urls-unique.txt"),
+        ("URLs com parametros", d["08_urls"] / "params-urls.txt"),
+        ("Arquivos JS ativos", d["09_js"] / "js-urls-live.txt"),
+        ("Endpoints extraidos", d["11_endpoints"] / "endpoints.txt"),
+        ("API bases", d["11_endpoints"] / "api-bases.txt"),
+        ("Arquivos sensiveis (200/403)", d["12_files_dirs"] / "sensitive-live.txt"),
+        ("Nuclei findings", d["13_vulnerabilities"] / "nuclei-findings.tsv"),
+        ("Subzy findings", d["13_vulnerabilities"] / "subzy.txt"),
+        ("Dalfox findings", d["13_vulnerabilities"] / "dalfox.txt"),
+    ]
+
+    # Quebra de severidades do Nuclei
+    sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "unknown": 0}
+    for row in read_lines(d["13_vulnerabilities"] / "nuclei-findings.tsv"):
+        sev = row.split("\t", 1)[0].lower()
+        sev_counts[sev] = sev_counts.get(sev, 0) + 1
+
+    lines = [
+        f"# Deep Recon Report — `{cfg.target}`",
+        "",
+        f"- **Gerado em:** `{now_str()}`",
+        f"- **Run ID:** `{cfg.run_id}`",
+        f"- **Perfil:** `{cfg.profile}` | **Paralelo:** `{cfg.parallel}` (jobs=`{cfg.jobs}`)",
+        f"- **Diretorio base:** `{cfg.output_dir}`",
+        "",
+        "## Resumo Consolidado",
+        "",
+        "| Categoria | Quantidade | Arquivo |",
+        "|---|---:|---|",
+    ]
+    for label, path in metrics:
+        lines.append(f"| {label} | {count_lines(path)} | `{path.relative_to(cfg.output_dir)}` |")
+
+    lines.extend([
+        "",
+        "## Severidades Nuclei",
+        "",
+        "| Critical | High | Medium | Low | Info | Unknown |",
+        "|---:|---:|---:|---:|---:|---:|",
+        f"| {sev_counts['critical']} | {sev_counts['high']} | {sev_counts['medium']} | {sev_counts['low']} | {sev_counts['info']} | {sev_counts['unknown']} |",
+        "",
+        f"## Novos Ativos Nesta Execucao (`{d['diffs'].relative_to(cfg.output_dir)}`)",
+        "",
+        "| Tipo | Novos |",
+        "|---|---:|",
+    ])
+    for label, fname in (
+        ("Subdominios", "new-subdomains.txt"),
+        ("Resolvidos DNS", "new-resolved.txt"),
+        ("IPv4", "new-ips.txt"),
+        ("URLs HTTP", "new-http.txt"),
+        ("URLs coletadas", "new-urls.txt"),
+        ("URLs JS", "new-js.txt"),
+        ("Nuclei findings", "new-nuclei.txt"),
+    ):
+        lines.append(f"| {label} | {count_lines(d['diffs'] / fname)} |")
+
+    sec_summary = d["10_secrets"] / "SECRETS_SUMMARY.md"
+    if sec_summary.exists():
+        lines.extend(["", "---", "", sec_summary.read_text(encoding="utf-8", errors="ignore").strip()])
+
+    techs = read_lines(d["07_technologies"] / "httpx-technologies.txt")
+    if techs:
+        lines.extend(["", "## Tecnologias Detectadas (httpx)", ""])
+        lines.extend(f"- `{t}`" for t in techs[:80])
+
+    write_text(cfg.report_path, "\n".join(lines) + "\n")
+    ckpt.mark_stage(stage, "DONE")
+    logger.log(f"[OK] Relatorio consolidado salvo em: {cfg.report_path}")
+
+
+# ============================================================
+# ORQUESTRADOR, STATUS & CLI
+# ============================================================
+
+
+STAGE_LIST: list[tuple[str, Callable[[ReconConfig, CheckpointManager, Logger], None]]] = [
+    ("01_subdomains", stage_01_subdomains),
+    ("02_dns", stage_02_dns),
+    ("03_ips", stage_03_ips),
+    ("04_ports", stage_04_ports),
+    ("05_services", stage_05_services),
+    ("06_http", stage_06_http),
+    ("07_technologies", stage_07_technologies),
+    ("08_urls", stage_08_urls),
+    ("09_js", stage_09_js),
+    ("10_secrets", stage_10_secrets),
+    ("11_endpoints", stage_11_endpoints),
+    ("12_files_dirs", stage_12_files_dirs),
+    ("13_vulnerabilities", stage_13_vulnerabilities),
+    ("14_reports", stage_14_reports),
+]
+
+STAGE_ALIASES: dict[str, str] = {
+    "subdomains": "01_subdomains", "subs": "01_subdomains",
+    "dns": "02_dns", "ips": "03_ips", "cdn": "03_ips",
+    "ports": "04_ports", "naabu": "04_ports",
+    "services": "05_services", "tls": "05_services", "tlsx": "05_services",
+    "http": "06_http", "httpx": "06_http", "screenshots": "06_http",
+    "tech": "07_technologies", "technologies": "07_technologies", "waf": "07_technologies",
+    "urls": "08_urls", "katana": "08_urls", "gau": "08_urls", "uro": "08_urls",
+    "js": "09_js", "jsluice": "09_js",
+    "secrets": "10_secrets", "gitleaks": "10_secrets", "kingfisher": "10_secrets",
+    "endpoints": "11_endpoints", "api": "11_endpoints", "params": "11_endpoints",
+    "files": "12_files_dirs", "dirs": "12_files_dirs",
+    "vulns": "13_vulnerabilities", "nuclei": "13_vulnerabilities", "takeover": "13_vulnerabilities",
+    "report": "14_reports", "reports": "14_reports", "final": "14_reports",
+}
+
+
+def resolve_stage_name(name: Optional[str]) -> Optional[str]:
+    if not name:
+        return None
+    key = name.strip().lower()
+    valid = {s for s, _ in STAGE_LIST}
+    if key in valid:
+        return key
+    return STAGE_ALIASES.get(key)
+
+
+def print_status(cfg: ReconConfig) -> None:
+    print(f"Alvo:      {cfg.target}")
+    print(f"Diretorio: {cfg.output_dir}")
+    if not cfg.checkpoint_path.exists():
+        print("Estado:    nenhum checkpoint encontrado ainda.")
+        return
+    data = json.loads(cfg.checkpoint_path.read_text(encoding="utf-8", errors="ignore"))
+    print(f"Iniciado:  {data.get('started', '-')}")
+    print(f"Atualizado:{data.get('updated', '-')}\n")
+    print("Etapas:")
+    for stage_name, _ in STAGE_LIST:
+        st = (data.get("stages") or {}).get(stage_name, {}).get("status", "PENDING")
+        print(f"  {stage_name:<22} {st}")
+    sec = cfg.dirs["10_secrets"] / "SECRETS_SUMMARY.md"
+    if sec.exists():
+        print("\n" + sec.read_text(encoding="utf-8", errors="ignore"))
+
+
+def _signal_handler(signum, frame) -> None:
+    STOP_EVENT.set()
+    with PRINT_LOCK:
+        print(f"\n[{now_str()}] [INTERRUPT] Sinal {signum} recebido. Encerrando ferramentas em execucao e preservando checkpoint...", flush=True)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    epilog = """Exemplos de uso:
+  python3 reconbot.py --install-only                              # instala/atualiza todas as ferramentas
+  python3 reconbot.py exemplo.com                                 # instala/atualiza + recon padrao paralelo
+  python3 reconbot.py exemplo.com --fast --no-update              # modo rapido, instala so ausentes
+  python3 reconbot.py exemplo.com --deep --exclude out_scope.txt  # modo profundo com filtro de escopo
+  python3 reconbot.py exemplo.com --only secrets --skip-install   # roda so os 8 scanners de secrets
+  python3 reconbot.py exemplo.com --reset-failed --skip-install   # retoma reexecutando so o que falhou
+  python3 reconbot.py exemplo.com --status                        # mostra progresso do checkpoint
+
+Etapas (e aliases para --only / --start):
+  01_subdomains (subdomains, subs)     08_urls (urls, katana, gau, uro)
+  02_dns (dns)                         09_js (js, jsluice)
+  03_ips (ips, cdn)                    10_secrets (secrets, gitleaks, kingfisher)
+  04_ports (ports, naabu)              11_endpoints (endpoints, api, params)
+  05_services (services, tls, tlsx)    12_files_dirs (files, dirs)
+  06_http (http, httpx, screenshots)   13_vulnerabilities (vulns, nuclei, takeover)
+  07_technologies (tech, waf)          14_reports (report, final)
+
+Variaveis de ambiente opcionais:
+  GITGUARDIAN_API_KEY=<chave>  (para ggshield na etapa 10_secrets)
+  PDCP_API_KEY=<chave>         (para chaos na etapa 01_subdomains)
+"""
+    p = argparse.ArgumentParser(
+        prog="reconbot.py",
+        description="Unified Authorized Deep Reconnaissance & Secret Exposure Pipeline (Python 3 stdlib)",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("target", nargs="?", help="Dominio alvo (FQDN, ex: exemplo.com)")
+    p.add_argument("--install-only", action="store_true", help="Instala/atualiza todas as ferramentas e encerra")
+    p.add_argument("--no-update", action="store_true", help="Instala apenas ferramentas ausentes (nao atualiza existentes)")
+    p.add_argument("--skip-install", action="store_true", help="Pula verificacao/instalacao de dependencias")
+    p.add_argument("--status", action="store_true", help="Exibe estado do checkpoint e contagens sem executar")
+    p.add_argument("--only", dest="only_stage", help="Executa apenas uma etapa (ex: 10_secrets, secrets, js, dns, nuclei)")
+    p.add_argument("--start", dest="start_stage", help="Inicia a partir de uma etapa especifica ate o final")
+    p.add_argument("--reset-failed", action="store_true", help="Limpa checkpoints FAILED/RUNNING antes de executar")
+    p.add_argument("--force", action="store_true", help="Ignora checkpoints DONE e reexecuta etapas selecionadas")
+    p.add_argument("--profile", choices=("fast", "standard", "deep"), default="standard", help="Perfil de profundidade")
+    p.add_argument("--fast", action="store_true", help="Atalho para --profile fast")
+    p.add_argument("--deep", action="store_true", help="Atalho para --profile deep")
+    p.add_argument("--exclude", type=Path, help="Arquivo com dominios/IPs fora de escopo (1 por linha)")
+    p.add_argument("--jobs", type=int, default=4, help="Maximo de ferramentas em paralelo (padrao: 4)")
+    p.add_argument("--threads", type=int, default=30, help="Threads internas por ferramenta (padrao: 30)")
+    p.add_argument("--rate-limit", type=int, default=50, help="Rate limit HTTP/DNS base (padrao: 50)")
+    p.add_argument("--nuclei-rl", type=int, default=20, help="Rate limit do Nuclei (padrao: 20)")
+    p.add_argument("--nuclei-conc", type=int, default=15, help="Concorrencia do Nuclei (padrao: 15)")
+    p.add_argument("--no-parallel", action="store_true", help="Forca execucao 100%% sequencial")
+    p.add_argument("--output-dir", type=Path, help="Diretorio de saida personalizado")
+    p.add_argument("--seclists", type=Path, help="Caminho para SecLists local")
+    p.add_argument("--max-js-files", type=int, default=500, help="Limite de arquivos JS baixados (padrao: 500)")
+    p.add_argument("--max-js-bytes", type=int, default=5_242_880, help="Tamanho maximo por arquivo JS em bytes (padrao: 5MB)")
+    p.add_argument("--kingfisher-validate", action="store_true", help="Habilita validacao ativa de chaves no Kingfisher")
+    p.add_argument("--trufflehog-verify", action="store_true", help="Habilita verificacao ativa de chaves no TruffleHog")
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    enrich_path()
+    signal.signal(signal.SIGINT, _signal_handler)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _signal_handler)
+
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    profile = "deep" if args.deep else ("fast" if args.fast else args.profile)
+    if args.exclude and not args.exclude.is_file():
+        print(f"[ERRO] Arquivo --exclude nao encontrado: {args.exclude}", file=sys.stderr)
+        return 2
+
+    if args.install_only:
+        out_dir = args.output_dir or (SCRIPT_DIR / "recon_results" / "_install")
+        cfg = ReconConfig(
+            target="install",
+            output_dir=out_dir,
+            profile=profile,
+            install_only=True,
+            update_tools=not args.no_update,
+        )
+        cfg.init_dirs(create=False)
+        cfg.dirs["14_reports"].mkdir(parents=True, exist_ok=True)
+        logger = Logger(cfg.install_log)
+        ToolInstaller(cfg, logger).run_all()
+        return 0
+
+    if not args.target:
+        parser.print_help()
+        return 2
+
+    target = args.target.strip().lower()
+    if not FQDN_RE.match(target):
+        print("[ERRO] Alvo invalido. Informe apenas um dominio FQDN, ex: exemplo.com", file=sys.stderr)
+        return 2
+
+    only_stage = resolve_stage_name(args.only_stage)
+    if args.only_stage and not only_stage:
+        valid = ", ".join(s for s, _ in STAGE_LIST)
+        print(f"[ERRO] Etapa desconhecida para --only: {args.only_stage}\nValidas: {valid}", file=sys.stderr)
+        return 2
+
+    start_stage = resolve_stage_name(args.start_stage)
+    if args.start_stage and not start_stage:
+        valid = ", ".join(s for s, _ in STAGE_LIST)
+        print(f"[ERRO] Etapa desconhecida para --start: {args.start_stage}\nValidas: {valid}", file=sys.stderr)
+        return 2
+
+    out_dir = args.output_dir or (SCRIPT_DIR / "recon_results" / safe_name(target))
+    cfg = ReconConfig(
+        target=target,
+        output_dir=out_dir,
+        profile=profile,
+        jobs=max(1, args.jobs),
+        threads=max(1, args.threads),
+        rate_limit=max(1, args.rate_limit),
+        nuclei_rl=max(1, args.nuclei_rl),
+        nuclei_conc=max(1, args.nuclei_conc),
+        parallel=not args.no_parallel,
+        skip_install=args.skip_install,
+        update_tools=not args.no_update,
+        force=args.force,
+        reset_failed=args.reset_failed,
+        only_stage=only_stage,
+        start_stage=start_stage,
+        status_only=args.status,
+        exclude_file=args.exclude,
+        seclists_dir=args.seclists,
+        max_js_files=max(1, args.max_js_files),
+        max_js_bytes=max(1024, args.max_js_bytes),
+        kingfisher_validate=args.kingfisher_validate,
+        trufflehog_verify=args.trufflehog_verify,
+    )
+
+    if cfg.status_only:
+        cfg.init_dirs(create=False)
+        print_status(cfg)
+        return 0
+
+    cfg.init_dirs(create=True)
+    logger = Logger(cfg.dirs["14_reports"] / "recon.log")
+    ckpt = CheckpointManager(cfg.checkpoint_path, target)
+
+    if cfg.reset_failed:
+        cleared = ckpt.reset_failed()
+        logger.log(f"[CHECKPOINT] {cleared} entradas FAILED/RUNNING limpas.")
+
+    logger.banner(
+        f"RECONBOT UNIFIED\n"
+        f"TARGET:  {cfg.target}\n"
+        f"OUTPUT:  {cfg.output_dir}\n"
+        f"PROFILE: {cfg.profile} | PARALLEL={cfg.parallel} (jobs={cfg.jobs})"
+    )
+
+    if not cfg.skip_install:
+        ToolInstaller(cfg, logger).run_all()
+    else:
+        logger.log("[INFO] Preflight de dependencias pulado (--skip-install).")
+
+    # Registra referencias das wordlists encontradas sem copia-las
+    wls = resolve_wordlists(cfg)
+    for cat, paths in wls.items():
+        write_text(cfg.dirs["00_wordlists"] / f"{cat}-sources.txt", "\n".join(str(p) for p in paths) + ("\n" if paths else ""))
+
+    if cfg.only_stage:
+        fn = dict(STAGE_LIST)[cfg.only_stage]
+        fn(cfg, ckpt, logger)
+        return 130 if STOP_EVENT.is_set() else 0
+
+    started = cfg.start_stage is None
+    for name, fn in STAGE_LIST:
+        if STOP_EVENT.is_set():
+            break
+        if not started:
+            if name == cfg.start_stage:
+                started = True
+            else:
+                continue
+        try:
+            fn(cfg, ckpt, logger)
+        except Exception as exc:
+            logger.log(f"[FATAL STAGE ERROR] {name}: {exc}")
+            ckpt.mark_stage(name, "FAILED", reason=str(exc))
+            break
+
+    ckpt.save()
+    if STOP_EVENT.is_set():
+        logger.log("[INTERRUPTED] Execucao interrompida. Reexecute o mesmo comando para retomar do checkpoint.")
+        return 130
+    logger.log(f"[✓] Pipeline concluido. Relatorio: {cfg.report_path}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
