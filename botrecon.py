@@ -230,6 +230,7 @@ class ReconConfig:
     skip_install: bool = False
     update_tools: bool = True
     verbose_install: bool = False
+    install_extras: bool = False
     force: bool = False
     reset_failed: bool = False
     only_stage: Optional[str] = None
@@ -247,29 +248,31 @@ class ReconConfig:
 
     def init_dirs(self, create: bool = True) -> None:
         base = self.output_dir
+        # Todos os relatorios e saidas ficam diretamente na pasta unica do alvo.
+        # Apenas js_files/ e criado sob demanda na etapa 09_js para isolar os bundles
+        # analisados pelos 8 scanners de secrets (evita re-escanear logs/relatorios).
         self.dirs = {
-            "00_wordlists": base / "00_wordlists",
-            "01_subdomains": base / "01_subdomains",
-            "02_dns": base / "02_dns",
-            "03_ips": base / "03_ips",
-            "04_ports": base / "04_ports",
-            "05_services": base / "05_services",
-            "06_http": base / "06_http",
-            "07_technologies": base / "07_technologies",
-            "08_urls": base / "08_urls",
-            "09_js": base / "09_js",
-            "09_js_files": base / "09_js" / "files",
-            "10_secrets": base / "10_secrets",
-            "11_endpoints": base / "11_endpoints",
-            "11_gf": base / "11_endpoints" / "gf",
-            "12_files_dirs": base / "12_files_dirs",
-            "13_vulnerabilities": base / "13_vulnerabilities",
-            "14_reports": base / "14_reports",
-            "diffs": base / "14_reports" / "diffs" / self.run_id,
+            "00_wordlists": base,
+            "01_subdomains": base,
+            "02_dns": base,
+            "03_ips": base,
+            "04_ports": base,
+            "05_services": base,
+            "06_http": base,
+            "07_technologies": base,
+            "08_urls": base,
+            "09_js": base,
+            "09_js_files": base / "js_files",
+            "10_secrets": base,
+            "11_endpoints": base,
+            "11_gf": base,
+            "12_files_dirs": base,
+            "13_vulnerabilities": base,
+            "14_reports": base,
+            "diffs": base,
         }
         if create:
-            for d in self.dirs.values():
-                d.mkdir(parents=True, exist_ok=True)
+            base.mkdir(parents=True, exist_ok=True)
         if self.exclude_file and self.exclude_file.is_file():
             pats: list[str] = []
             for line in self.exclude_file.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -618,52 +621,57 @@ def run_cmd(
 class ToolInstaller:
     """Installs and updates all external binaries, runtimes, pipx CLIs, repos, and resolvers."""
 
-    PD_MODULES = {
+    PD_CORE = {
         "subfinder": "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
         "dnsx": "github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
-        "httpx": "github.com/projectdiscovery/httpx/cmd/httpx@latest",
+        "cdncheck": "github.com/projectdiscovery/cdncheck/cmd/cdncheck@latest",
         "naabu": "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
-        "nuclei": "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+        "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@latest",
+        "httpx": "github.com/projectdiscovery/httpx/cmd/httpx@latest",
         "katana": "github.com/projectdiscovery/katana/cmd/katana@latest",
+        "nuclei": "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+    }
+
+    PD_EXTRAS = {
         "asnmap": "github.com/projectdiscovery/asnmap/cmd/asnmap@latest",
         "mapcidr": "github.com/projectdiscovery/mapcidr/cmd/mapcidr@latest",
         "alterx": "github.com/projectdiscovery/alterx/cmd/alterx@latest",
-        "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@latest",
-        "cdncheck": "github.com/projectdiscovery/cdncheck/cmd/cdncheck@latest",
         "urlfinder": "github.com/projectdiscovery/urlfinder/cmd/urlfinder@latest",
         "chaos": "github.com/projectdiscovery/chaos-client/cmd/chaos@latest",
     }
 
-    GO_TOOLS: list[tuple[str, str, Optional[str]]] = [
-        ("amass", "github.com/owasp-amass/amass/v5/cmd/amass@main", "0"),
+    GO_CORE: list[tuple[str, str, Optional[str]]] = [
+        ("waybackurls", "github.com/tomnomnom/waybackurls@latest", None),
+        ("subjs", "github.com/lc/subjs@latest", None),
+        ("jsluice", "github.com/BishopFox/jsluice/cmd/jsluice@latest", "1"),
+        ("mantra", "github.com/brosck/mantra@latest", None),
+        ("subzy", "github.com/PentestPad/subzy@latest", None),
+    ]
+
+    GO_EXTRAS: list[tuple[str, str, Optional[str]]] = [
         ("assetfinder", "github.com/tomnomnom/assetfinder@latest", None),
         ("anew", "github.com/tomnomnom/anew@latest", None),
         ("fff", "github.com/tomnomnom/fff@latest", None),
         ("gf", "github.com/tomnomnom/gf@latest", None),
         ("qsreplace", "github.com/tomnomnom/qsreplace@latest", None),
         ("unfurl", "github.com/tomnomnom/unfurl@latest", None),
-        ("waybackurls", "github.com/tomnomnom/waybackurls@latest", None),
-        ("gau", "github.com/lc/gau/v2/cmd/gau@latest", None),
         ("gospider", "github.com/jaeles-project/gospider@latest", None),
         ("hakrevdns", "github.com/hakluke/hakrevdns@latest", None),
         ("hakrawler", "github.com/hakluke/hakrawler@latest", None),
         ("puredns", "github.com/d3mondev/puredns/v2@latest", None),
-        ("subjs", "github.com/lc/subjs@latest", None),
-        ("subzy", "github.com/PentestPad/subzy@latest", None),
         ("gowitness", "github.com/sensepost/gowitness@latest", None),
-        ("ffuf", "github.com/ffuf/ffuf/v2@latest", None),
-        ("jsluice", "github.com/BishopFox/jsluice/cmd/jsluice@latest", "1"),
-        ("mantra", "github.com/Brosck/mantra@latest", None),
-        ("gitleaks", "github.com/gitleaks/gitleaks/v8@latest", None),
         ("dalfox", "github.com/hahwul/dalfox/v2@latest", None),
         ("Gxss", "github.com/KathanP19/Gxss@latest", None),
         ("kxss", "github.com/Emoe/kxss@latest", None),
     ]
 
-    PIPX_TOOLS: list[tuple[str, str, str]] = [
+    PIPX_CORE: list[tuple[str, str, str]] = [
         ("ggshield", "ggshield", "ggshield"),
         ("detect-secrets", "detect-secrets", "detect-secrets"),
         ("uro", "uro", "uro"),
+    ]
+
+    PIPX_EXTRAS: list[tuple[str, str, str]] = [
         ("arjun", "arjun", "arjun"),
         ("dirsearch", "dirsearch", "dirsearch"),
         ("wafw00f", "wafw00f", "wafw00f"),
@@ -671,17 +679,19 @@ class ToolInstaller:
         ("paramspider", "git+https://github.com/devanshbatham/ParamSpider.git", "paramspider"),
     ]
 
-    INVENTORY_BINS = [
-        "git", "curl", "jq", "python3", "nmap", "prips", "massdns",
-        "subfinder", "dnsx", "httpx", "naabu", "nuclei", "katana",
-        "asnmap", "mapcidr", "alterx", "tlsx", "cdncheck", "urlfinder",
-        "amass", "assetfinder", "findomain", "anew", "fff", "gf",
-        "qsreplace", "unfurl", "waybackurls", "gau", "gospider",
-        "hakrevdns", "hakrawler", "puredns", "subjs", "subzy",
-        "gowitness", "ffuf", "jsluice", "mantra", "gitleaks",
-        "trufflehog", "kingfisher", "ggshield", "detect-secrets",
-        "uro", "arjun", "dirsearch", "wafw00f", "xnLinkFinder",
-        "paramspider", "dalfox", "Gxss", "kxss",
+    CORE_INVENTORY_BINS = [
+        "subfinder", "amass", "dnsx", "cdncheck", "naabu", "tlsx",
+        "httpx", "katana", "nuclei", "gau", "waybackurls", "uro",
+        "subjs", "jsluice", "mantra", "gitleaks", "trufflehog",
+        "kingfisher", "ggshield", "detect-secrets", "subzy", "ffuf",
+    ]
+
+    EXTRA_INVENTORY_BINS = [
+        "nmap", "prips", "massdns", "asnmap", "mapcidr", "alterx",
+        "urlfinder", "assetfinder", "findomain", "anew", "fff", "gf",
+        "qsreplace", "unfurl", "gospider", "hakrevdns", "hakrawler",
+        "puredns", "gowitness", "arjun", "dirsearch", "wafw00f",
+        "xnLinkFinder", "paramspider", "dalfox", "Gxss", "kxss",
     ]
 
     def __init__(self, cfg: ReconConfig, logger: Logger) -> None:
@@ -692,6 +702,7 @@ class ToolInstaller:
         self.is_linux = platform.system().lower() == "linux"
         self.sudo = self._detect_sudo()
         self.bin_dir, self.bin_sudo = self._detect_bin_dir()
+        self.use_direct_goproxy: bool = False
 
     def _detect_sudo(self) -> list[str]:
         if not self.is_linux:
@@ -844,11 +855,152 @@ class ToolInstaller:
         except Exception as exc:
             append_text(self.log_path, f"[CLOCK SYNC ERR] {exc}\n")
 
+    @staticmethod
+    def _has_libpcap_runtime() -> bool:
+        if command_exists("ldconfig"):
+            try:
+                res = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True, timeout=10)
+                if res.returncode == 0 and "libpcap.so" in (res.stdout or ""):
+                    return True
+            except Exception:
+                pass
+        for root in (Path("/usr/lib"), Path("/lib")):
+            if root.is_dir():
+                for _ in root.rglob("libpcap.so*"):
+                    return True
+        return False
+
+    def _resolve_github_latest_tag(self, repo: str) -> str:
+        """Resolve latest GitHub release tag via 302 redirect (zero api.github.com rate limit)."""
+        url = f"https://github.com/{repo}/releases/latest"
+        final_url = ""
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "reconbot/2026"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                final_url = resp.geturl()
+        except Exception:
+            if command_exists("curl"):
+                res = subprocess.run(
+                    ["curl", "-fsSLI", "-o", os.devnull, "-w", "%{url_effective}", "--max-time", "20", url],
+                    capture_output=True, text=True,
+                )
+                if res.returncode == 0:
+                    final_url = (res.stdout or "").strip()
+        if "/releases/tag/" in final_url:
+            return final_url.rsplit("/releases/tag/", 1)[-1].strip("/")
+        return ""
+
+    def _extract_and_install_archive(self, archive: Path, bin_name: str) -> bool:
+        extract_dir = archive.parent / "extracted"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if archive.name.lower().endswith(".zip"):
+                with zipfile.ZipFile(archive, "r") as zf:
+                    zf.extractall(extract_dir)
+            else:
+                with tarfile.open(archive, "r:*") as tf:
+                    tf.extractall(extract_dir)
+        except Exception as exc:
+            append_text(self.log_path, f"[EXTRACT ERR] {archive.name}: {exc}\n")
+            return False
+        found_bin = next((p for p in extract_dir.rglob(bin_name) if p.is_file()), None)
+        if not found_bin:
+            return False
+        return self._exec(self.bin_sudo + ["install", "-m", "755", str(found_bin), str(self.bin_dir / bin_name)], timeout=30) == 0
+
+    def _install_github_release(self, repo: str, bin_name: str) -> bool:
+        """Download and install a prebuilt Linux binary directly from GitHub Releases."""
+        if not self.is_linux:
+            return False
+        mach = platform.machine().lower()
+        is_arm = mach in ("aarch64", "arm64")
+        arch = "arm64" if is_arm else "amd64"
+        arch_tokens = ("arm64", "aarch64") if is_arm else ("amd64", "x64", "x86_64")
+
+        # Passo A: URL direta via redirect /releases/latest (sem limite de 60 req/h da api.github.com)
+        direct_urls: list[str] = []
+        if repo.lower() == "findomain/findomain":
+            z = "findomain-aarch64.zip" if is_arm else "findomain-linux.zip"
+            direct_urls.append(f"https://github.com/Findomain/Findomain/releases/latest/download/{z}")
+        else:
+            tag = self._resolve_github_latest_tag(repo)
+            if tag:
+                ver = tag.lstrip("v")
+                if repo.startswith("projectdiscovery/"):
+                    direct_urls.append(f"https://github.com/{repo}/releases/download/{tag}/{bin_name}_{ver}_linux_{arch}.zip")
+                elif repo == "gitleaks/gitleaks":
+                    gl_arch = "arm64" if is_arm else "x64"
+                    direct_urls.append(f"https://github.com/{repo}/releases/download/{tag}/gitleaks_{ver}_linux_{gl_arch}.tar.gz")
+                elif repo in ("lc/gau", "ffuf/ffuf"):
+                    direct_urls.append(f"https://github.com/{repo}/releases/download/{tag}/{bin_name}_{ver}_linux_{arch}.tar.gz")
+
+        for durl in direct_urls:
+            with tempfile.TemporaryDirectory() as tmp:
+                archive = Path(tmp) / durl.rsplit("/", 1)[-1]
+                if self._download(durl, archive, timeout=180) and self._extract_and_install_archive(archive, bin_name):
+                    return True
+
+        # Passo B: fallback via api.github.com caso o padrao de nome do release mude
+        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+        headers = {"User-Agent": "reconbot/2026", "Accept": "application/vnd.github+json"}
+        gh_tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if gh_tok:
+            headers["Authorization"] = f"Bearer {gh_tok}"
+
+        raw_json = ""
+        try:
+            req = urllib.request.Request(api_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw_json = resp.read().decode("utf-8", errors="ignore")
+        except Exception as exc:
+            append_text(self.log_path, f"[GH API urllib ERR] {repo}: {exc}\n")
+            if command_exists("curl"):
+                curl_cmd = ["curl", "-fsSL", "--max-time", "20", "-H", "Accept: application/vnd.github+json"]
+                if gh_tok:
+                    curl_cmd.extend(["-H", f"Authorization: Bearer {gh_tok}"])
+                curl_cmd.append(api_url)
+                res = subprocess.run(curl_cmd, capture_output=True, text=True)
+                if res.returncode == 0:
+                    raw_json = res.stdout or ""
+        if not raw_json:
+            return False
+
+        try:
+            data = json.loads(raw_json)
+        except json.JSONDecodeError:
+            return False
+
+        asset_url = ""
+        asset_name = ""
+        for asset in data.get("assets") or []:
+            name = str(asset.get("name") or "")
+            low = name.lower()
+            if "linux" not in low:
+                continue
+            if not any(tok in low for tok in arch_tokens):
+                continue
+            if not low.endswith((".zip", ".tar.gz", ".tgz")):
+                continue
+            if any(bad in low for bad in (".sha256", ".sig", ".asc", "checksum", ".deb", ".rpm")):
+                continue
+            asset_url = str(asset.get("browser_download_url") or "")
+            asset_name = name
+            if "musl" not in low:
+                break
+        if not asset_url:
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / asset_name
+            if not self._download(asset_url, archive, timeout=180):
+                return False
+            return self._extract_and_install_archive(archive, bin_name)
+
     def install_sys_packages(self) -> None:
         if not self.is_linux:
             self.logger.log("[DEPS] Sistema nao-Linux detectado; pulando pacotes apt/dnf/pacman.")
             return
-        self.logger.log("[DEPS] Verificando pacotes base do sistema e bibliotecas de compilacao...")
+        self.logger.log("[DEPS] Verificando dependencias base enxutas do sistema...")
         if command_exists("apt-get"):
             env_apt = {
                 "DEBIAN_FRONTEND": "noninteractive",
@@ -859,19 +1011,27 @@ class ToolInstaller:
                 "-o", "Dpkg::Options::=--force-confdef",
                 "-o", "Dpkg::Options::=--force-confold",
             ]
+            # Somente o minimo real necessario para o Core (sem jq, sem chromium, sem build-essential/lib*-dev)
             base_pkgs = [
-                "git", "curl", "wget", "jq", "unzip", "tar", "gzip", "ca-certificates",
-                "build-essential", "gcc", "g++", "make", "pkg-config",
-                "libpcap-dev", "libssl-dev", "libffi-dev", "libxml2-dev", "libxslt1-dev",
-                "python3", "python3-dev", "python3-pip", "python3-venv", "pipx",
-                "prips", "nmap",
+                "git", "curl", "unzip", "tar", "ca-certificates",
+                "gcc", "python3", "python3-venv", "pipx",
             ]
-            missing_pkgs = [p for p in base_pkgs if not self._dpkg_installed(p)]
-            if not command_exists("massdns") and not self._dpkg_installed("massdns"):
-                missing_pkgs.append("massdns")
-            need_chrome = not any(command_exists(c) for c in ("chromium", "chromium-browser", "google-chrome"))
+            if self.cfg.install_extras:
+                base_pkgs.extend([
+                    "jq", "wget", "gzip", "build-essential", "g++", "make", "pkg-config",
+                    "libpcap-dev", "libssl-dev", "libffi-dev", "libxml2-dev", "libxslt1-dev",
+                    "python3-dev", "python3-pip", "prips", "nmap",
+                ])
+                if not command_exists("massdns") and not self._dpkg_installed("massdns"):
+                    base_pkgs.append("massdns")
 
-            if missing_pkgs or need_chrome:
+            missing_pkgs = [p for p in base_pkgs if not self._dpkg_installed(p)]
+            need_libpcap_rt = not self._has_libpcap_runtime()
+            need_chrome = self.cfg.install_extras and not any(
+                command_exists(c) for c in ("chromium", "chromium-browser", "google-chrome")
+            )
+
+            if missing_pkgs or need_libpcap_rt or need_chrome:
                 self.logger.log("[DEPS] Atualizando indice apt-get...")
                 self._exec(self.sudo + ["apt-get", "update", "-qq"], timeout=180, env_extra=env_apt)
             if missing_pkgs:
@@ -882,36 +1042,28 @@ class ToolInstaller:
                     env_extra=env_apt,
                 )
             else:
-                self.logger.log("[DEPS] Todos os pacotes base apt ja estao instalados.")
+                self.logger.log("[DEPS] Dependencias base apt ja estao presentes (nenhum pacote instalado).")
+            if need_libpcap_rt:
+                self.logger.log("[DEPS] Instalando libpcap runtime (exigida pelo naabu)...")
+                if self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", *dpkg_opts, "libpcap0.8t64"], timeout=180, env_extra=env_apt) != 0:
+                    self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", *dpkg_opts, "libpcap0.8"], timeout=180, env_extra=env_apt)
             if need_chrome:
-                self.logger.log("[DEPS] Instalando chromium para screenshots (gowitness)...")
+                self.logger.log("[DEPS] Instalando chromium para screenshots (--install-extras)...")
                 if self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", *dpkg_opts, "chromium"], timeout=300, env_extra=env_apt) != 0:
                     self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", *dpkg_opts, "chromium-browser"], timeout=300, env_extra=env_apt)
         elif command_exists("dnf"):
-            self._exec(
-                self.sudo
-                + [
-                    "dnf", "install", "-y", "-q",
-                    "git", "curl", "wget", "jq", "unzip", "tar", "gzip", "gcc", "gcc-c++", "make",
-                    "pkgconfig", "libpcap-devel", "openssl-devel", "libffi-devel",
-                    "libxml2-devel", "libxslt-devel", "python3", "python3-devel", "python3-pip",
-                    "pipx", "nmap", "chromium",
-                ]
-            )
+            pkgs = ["git", "curl", "jq", "unzip", "tar", "gcc", "python3", "pipx"]
+            if self.cfg.install_extras:
+                pkgs.extend(["wget", "make", "pkgconfig", "libpcap-devel", "nmap", "chromium"])
+            self._exec(self.sudo + ["dnf", "install", "-y", "-q", *pkgs])
         elif command_exists("pacman"):
-            self._exec(
-                self.sudo
-                + [
-                    "pacman", "-Sy", "--noconfirm", "--needed",
-                    "git", "curl", "wget", "jq", "unzip", "tar", "gzip", "base-devel",
-                    "libpcap", "openssl", "libffi", "libxml2", "libxslt",
-                    "python", "python-pip", "python-pipx", "nmap", "chromium",
-                ]
-            )
+            pkgs = ["git", "curl", "jq", "unzip", "tar", "gcc", "python", "python-pipx"]
+            if self.cfg.install_extras:
+                pkgs.extend(["wget", "base-devel", "libpcap", "nmap", "chromium"])
+            self._exec(self.sudo + ["pacman", "-Sy", "--noconfirm", "--needed", *pkgs])
 
-        # Compila massdns (dependencia do puredns) se nao vier pela distro
-        if not command_exists("massdns") and command_exists("git") and command_exists("make") and command_exists("gcc"):
-            self.logger.log("[DEPS] Compilando massdns a partir de blechschmidt/massdns...")
+        if self.cfg.install_extras and not command_exists("massdns") and command_exists("git") and command_exists("make") and command_exists("gcc"):
+            self.logger.log("[DEPS] Compilando massdns (--install-extras)...")
             with tempfile.TemporaryDirectory() as tmp:
                 repo = Path(tmp) / "massdns"
                 if (
@@ -1010,29 +1162,27 @@ class ToolInstaller:
 
     def verify_prerequisites(self) -> None:
         go_bin = find_go_binary()
-        libpcap_ok = False
-        if command_exists("pkg-config"):
-            libpcap_ok = subprocess.run(["pkg-config", "--exists", "libpcap"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-        elif self.is_linux and command_exists("dpkg-query"):
-            libpcap_ok = self._dpkg_installed("libpcap-dev")
-        chrome_ok = any(command_exists(c) for c in ("chromium", "chromium-browser", "google-chrome"))
-
-        checks = [
+        ca_ok = Path("/etc/ssl/certs").is_dir() if self.is_linux else True
+        checks: list[tuple[str, bool]] = [
             ("git", command_exists("git")),
             ("curl", command_exists("curl")),
             ("tar", command_exists("tar")),
             ("unzip", command_exists("unzip")),
+            ("ca-certs", ca_ok),
             ("gcc", command_exists("gcc")),
-            ("g++", command_exists("g++")),
-            ("make", command_exists("make")),
-            ("pkg-config", command_exists("pkg-config")),
-            ("libpcap-dev", libpcap_ok),
+            ("libpcap", self._has_libpcap_runtime() if self.is_linux else True),
             ("python3", command_exists("python3") or bool(sys.executable)),
             ("pipx", command_exists("pipx")),
             ("go", bool(go_bin)),
-            ("massdns", command_exists("massdns")),
-            ("chromium", chrome_ok),
         ]
+        if self.cfg.install_extras:
+            chrome_ok = any(command_exists(c) for c in ("chromium", "chromium-browser", "google-chrome"))
+            checks.extend([
+                ("make", command_exists("make")),
+                ("pkg-config", command_exists("pkg-config")),
+                ("massdns", command_exists("massdns")),
+                ("chromium", chrome_ok),
+            ])
         ok_names = [n for n, ok in checks if ok]
         miss_names = [n for n, ok in checks if not ok]
         self.logger.log(f"[PREFLIGHT DEPS] {len(ok_names)}/{len(checks)} dependencias base OK: {', '.join(ok_names)}")
@@ -1049,25 +1199,56 @@ class ToolInstaller:
             self.logger.log(f"[AVISO] Go indisponivel; pulando {bin_name}.")
             return
         self.logger.log(f"[DEPS] Instalando/atualizando (go): {bin_name}")
-        extra = {"CGO_ENABLED": cgo} if cgo is not None else None
-        rc = self._exec([go_bin, "install", "-v", module], timeout=600, env_extra=extra)
+        extra: dict[str, str] = {}
+        if cgo is not None:
+            extra["CGO_ENABLED"] = cgo
+        tried_cn = False
+        if self.use_direct_goproxy:
+            extra["GOPROXY"] = "https://goproxy.cn,direct"
+            extra["GOSUMDB"] = "sum.golang.google.cn"
+            tried_cn = True
+        rc = self._exec([go_bin, "install", "-v", module], timeout=600, env_extra=extra or None)
+        if rc != 0 and not tried_cn and not STOP_EVENT.is_set():
+            # Fallback 1: proxy Go CN (https://goproxy.cn,direct) — rapido e contorna 403 no proxy.golang.org
+            self.use_direct_goproxy = True
+            self.logger.log(f"[DEPS] Retry com GOPROXY=https://goproxy.cn,direct: {bin_name}")
+            cn_env = dict(extra)
+            cn_env["GOPROXY"] = "https://goproxy.cn,direct"
+            cn_env["GOSUMDB"] = "sum.golang.google.cn"
+            rc = self._exec([go_bin, "install", "-v", module], timeout=600, env_extra=cn_env)
+        if rc != 0 and not STOP_EVENT.is_set():
+            # Fallback 2: direto do GitHub sem sumdb
+            self.use_direct_goproxy = True
+            self.logger.log(f"[DEPS] Retry com GOPROXY=direct GOSUMDB=off: {bin_name}")
+            direct_env = dict(extra)
+            direct_env["GOPROXY"] = "direct"
+            direct_env["GOSUMDB"] = "off"
+            rc = self._exec([go_bin, "install", "-v", module], timeout=600, env_extra=direct_env)
         if rc == 0:
             self.logger.log(f"[DEPS] [OK] {bin_name}")
         else:
             self.logger.log(f"[AVISO] Falha ao instalar/atualizar {bin_name} (rc={rc}, ver {self.log_path}).")
 
     def ensure_pd_tools(self) -> None:
-        self.ensure_go_tool("pdtm", "github.com/projectdiscovery/pdtm/cmd/pdtm@latest")
+        pd_target = dict(self.PD_CORE)
+        if self.cfg.install_extras:
+            pd_target.update(self.PD_EXTRAS)
+        for tool_name, mod in pd_target.items():
+            if STOP_EVENT.is_set():
+                return
+            if command_exists(tool_name) and not self.cfg.update_tools:
+                continue
+            repo_name = "chaos-client" if tool_name == "chaos" else tool_name
+            self.logger.log(f"[DEPS] Instalando/atualizando (GitHub release): {tool_name}")
+            if self._install_github_release(f"projectdiscovery/{repo_name}", tool_name):
+                self.logger.log(f"[DEPS] [OK] {tool_name}")
+                continue
+            # Fallback para go install (instala libpcap-dev sob demanda apenas se naabu precisar compilar)
+            if tool_name == "naabu" and self.is_linux and command_exists("apt-get") and not self._dpkg_installed("libpcap-dev"):
+                env_apt = {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"}
+                self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", "libpcap-dev", "pkg-config"], timeout=180, env_extra=env_apt)
+            self.ensure_go_tool(tool_name, mod)
         enrich_path()
-        if command_exists("pdtm"):
-            self.logger.log("[DEPS] Sincronizando suite ProjectDiscovery via pdtm...")
-            self._exec(["pdtm", "-i", ",".join(self.PD_MODULES.keys())], timeout=900)
-            if self.cfg.update_tools:
-                self._exec(["pdtm", "-ua"], timeout=900)
-            enrich_path()
-        for tool_name, mod in self.PD_MODULES.items():
-            if not command_exists(tool_name):
-                self.ensure_go_tool(tool_name, mod)
         if command_exists("nuclei"):
             self.logger.log("[DEPS] Atualizando templates do Nuclei...")
             self._exec(["nuclei", "-ut", "-silent"], timeout=600)
@@ -1075,7 +1256,26 @@ class ToolInstaller:
     def ensure_binary_tools(self) -> None:
         if not self.is_linux:
             return
-        mach = platform.machine().lower()
+
+        # Binarios pre-compilados oficiais do GitHub (segundos, sem proxy.golang.org nem compilacao)
+        gh_binaries: list[tuple[str, str, Optional[str]]] = [
+            ("gitleaks/gitleaks", "gitleaks", "github.com/zricethezav/gitleaks/v8@latest"),
+            ("lc/gau", "gau", "github.com/lc/gau/v2/cmd/gau@latest"),
+            ("ffuf/ffuf", "ffuf", "github.com/ffuf/ffuf/v2@latest"),
+        ]
+        if self.cfg.install_extras:
+            gh_binaries.append(("Findomain/Findomain", "findomain", None))
+
+        for repo, bin_name, go_fallback in gh_binaries:
+            if STOP_EVENT.is_set():
+                return
+            if command_exists(bin_name) and not self.cfg.update_tools:
+                continue
+            self.logger.log(f"[DEPS] Instalando/atualizando (GitHub release): {bin_name}")
+            if self._install_github_release(repo, bin_name):
+                self.logger.log(f"[DEPS] [OK] {bin_name}")
+            elif go_fallback and not command_exists(bin_name):
+                self.ensure_go_tool(bin_name, go_fallback)
 
         # TruffleHog (script oficial trufflesecurity)
         if not command_exists("trufflehog") or self.cfg.update_tools:
@@ -1103,49 +1303,23 @@ class ToolInstaller:
                     if nested.exists() and not target.exists():
                         self._exec(self.bin_sudo + ["mv", "-f", str(nested), str(target)])
 
-        # Findomain (release oficial GitHub ZIP)
-        if not command_exists("findomain") or self.cfg.update_tools:
-            self.logger.log("[DEPS] Instalando/atualizando Findomain...")
-            zip_name = "findomain-aarch64.zip" if mach in ("aarch64", "arm64") else "findomain-linux.zip"
-            with tempfile.TemporaryDirectory() as tmp:
-                zf_path = Path(tmp) / zip_name
-                if self._download(f"https://github.com/Findomain/Findomain/releases/latest/download/{zip_name}", zf_path):
-                    try:
-                        with zipfile.ZipFile(zf_path, "r") as zf:
-                            zf.extractall(tmp)
-                        extracted = Path(tmp) / "findomain"
-                        if extracted.exists():
-                            self._exec(self.bin_sudo + ["install", "-m", "755", str(extracted), str(self.bin_dir / "findomain")])
-                    except Exception as exc:
-                        append_text(self.log_path, f"[FINDOMAIN ERR] {exc}\n")
-
-        # Fallback binario oficial para Gitleaks caso go install falhe
-        if not command_exists("gitleaks"):
-            self.logger.log("[DEPS] Baixando binario oficial do Gitleaks (fallback)...")
-            gl_arch = "arm64" if mach in ("aarch64", "arm64") else "x64"
-            try:
-                req = urllib.request.Request(
-                    "https://api.github.com/repos/gitleaks/gitleaks/releases/latest",
-                    headers={"User-Agent": "reconbot/2026"},
-                )
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    tag = json.loads(resp.read().decode("utf-8")).get("tag_name", "").lstrip("v")
-                if tag:
-                    with tempfile.TemporaryDirectory() as tmp:
-                        tgz = Path(tmp) / "gitleaks.tar.gz"
-                        url = f"https://github.com/gitleaks/gitleaks/releases/download/v{tag}/gitleaks_{tag}_linux_{gl_arch}.tar.gz"
-                        if self._download(url, tgz):
-                            with tarfile.open(tgz, "r:gz") as tf:
-                                tf.extract("gitleaks", path=tmp)
-                            self._exec(self.bin_sudo + ["install", "-m", "755", str(Path(tmp) / "gitleaks"), str(self.bin_dir / "gitleaks")])
-            except Exception as exc:
-                append_text(self.log_path, f"[GITLEAKS FALLBACK ERR] {exc}\n")
+        # Amass: preserva se ja instalado; instala via apt ou go se ausente
+        if not command_exists("amass"):
+            if command_exists("apt-get"):
+                self.logger.log("[DEPS] Instalando amass via apt-get...")
+                env_apt = {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"}
+                self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", "amass"], timeout=300, env_extra=env_apt)
+            if not command_exists("amass"):
+                self.ensure_go_tool("amass", "github.com/owasp-amass/amass/v5/cmd/amass@main", "0")
 
     def ensure_pipx_tools(self) -> None:
         if not command_exists("pipx"):
             self.logger.log("[AVISO] pipx indisponivel; pulando instalacao de ferramentas Python CLI.")
             return
-        for bin_name, spec, pkg_name in self.PIPX_TOOLS:
+        targets = list(self.PIPX_CORE)
+        if self.cfg.install_extras:
+            targets.extend(self.PIPX_EXTRAS)
+        for bin_name, spec, pkg_name in targets:
             if command_exists(bin_name) and not self.cfg.update_tools:
                 continue
             if not command_exists(bin_name):
@@ -1163,11 +1337,12 @@ class ToolInstaller:
     def _sync_git_repo(self, url: str, dest: Path) -> None:
         if not command_exists("git"):
             return
+        git_env = {"GIT_TERMINAL_PROMPT": "0"}
         if not (dest / ".git").exists():
             self.logger.log(f"[DEPS] Clonando {dest.name}...")
-            self._exec(["git", "clone", "--depth", "1", url, str(dest)], timeout=300)
+            self._exec(["git", "clone", "--depth", "1", url, str(dest)], timeout=300, env_extra=git_env)
         elif self.cfg.update_tools:
-            self._exec(["git", "-C", str(dest), "pull", "--ff-only"], timeout=180)
+            self._exec(["git", "-C", str(dest), "pull", "--ff-only"], timeout=180, env_extra=git_env)
 
     def _ensure_repo_venv(self, repo_dir: Path) -> None:
         req = repo_dir / "requirements.txt"
@@ -1184,12 +1359,14 @@ class ToolInstaller:
                 marker.write_text(now_str() + "\n", encoding="utf-8")
 
     def ensure_helpers_and_wordlists(self) -> None:
+        # Core: SecretFinder (m4ll0k/SecretFinder + venv isolado)
         self._sync_git_repo("https://github.com/m4ll0k/SecretFinder.git", SCRIPT_DIR / "SecretFinder")
         self._ensure_repo_venv(SCRIPT_DIR / "SecretFinder")
 
-        self._sync_git_repo("https://github.com/m4ll0k/takeover.git", SCRIPT_DIR / "takeover")
-        self._ensure_repo_venv(SCRIPT_DIR / "takeover")
+        if not self.cfg.install_extras:
+            return
 
+        # Extras (--install-extras)
         self._sync_git_repo("https://github.com/IvanGlinkin/Fast-Google-Dorks-Scan.git", SCRIPT_DIR / "Fast-Google-Dorks-Scan")
         fgds = SCRIPT_DIR / "Fast-Google-Dorks-Scan" / "FGDS.sh"
         if fgds.exists() and self.is_linux:
@@ -1206,7 +1383,6 @@ class ToolInstaller:
             for jf in gf_repo.glob("*.json"):
                 shutil.copy2(jf, gf_home / jf.name)
 
-        # Resolvers atualizados para puredns/massdns (trickest/resolvers)
         puredns_cfg = Path.home() / ".config" / "puredns"
         puredns_cfg.mkdir(parents=True, exist_ok=True)
         for fname in ("resolvers.txt", "resolvers-trusted.txt"):
@@ -1217,16 +1393,20 @@ class ToolInstaller:
                         shutil.copy2(dest, SCRIPT_DIR / "resolvers.txt")
 
     def print_inventory(self) -> None:
-        present = [b for b in self.INVENTORY_BINS if command_exists(b)]
-        missing = [b for b in self.INVENTORY_BINS if not command_exists(b)]
-        self.logger.log(f"[DEPS] Inventario: {len(present)}/{len(self.INVENTORY_BINS)} binarios disponiveis.")
+        bins = list(self.CORE_INVENTORY_BINS)
+        if self.cfg.install_extras:
+            bins.extend(self.EXTRA_INVENTORY_BINS)
+        present = [b for b in bins if command_exists(b)]
+        missing = [b for b in bins if not command_exists(b)]
+        sf_ok = (SCRIPT_DIR / "SecretFinder" / "SecretFinder.py").is_file() or command_exists("SecretFinder")
+        mode_lbl = "core+extras" if self.cfg.install_extras else "core enxuto"
+        self.logger.log(f"[DEPS] Inventario ({mode_lbl}): {len(present)}/{len(bins)} binarios OK | SecretFinder={'OK' if sf_ok else 'AUSENTE'}")
         if missing:
             self.logger.log(f"[AVISO] Ausentes ({len(missing)}): {', '.join(missing)} (ver {self.log_path})")
 
     def run_all(self) -> None:
-        self.logger.banner(
-            f"FASE 1/2 — DEPENDENCIAS BASE (Clock, SO, CGO/Python, Go, pipx, massdns, chromium)"
-        )
+        mode_lbl = "CORE + EXTRAS" if self.cfg.install_extras else "CORE ENXUTO"
+        self.logger.banner(f"FASE 1/2 — DEPENDENCIAS BASE ({mode_lbl}: Clock, SO, Go, pipx)")
         enrich_path()
         self.sync_system_clock()
         self.install_sys_packages()
@@ -1234,19 +1414,20 @@ class ToolInstaller:
         self.ensure_pipx_runtime()
         self.verify_prerequisites()
 
-        self.logger.banner(
-            f"FASE 2/2 — INSTALACAO E ATUALIZACAO DE FERRAMENTAS (update={self.cfg.update_tools})"
-        )
+        self.logger.banner(f"FASE 2/2 — FERRAMENTAS ({mode_lbl} | update={self.cfg.update_tools})")
         self.ensure_pd_tools()
+        self.ensure_binary_tools()
+        go_targets = list(self.GO_CORE)
+        if self.cfg.install_extras:
+            go_targets.extend(self.GO_EXTRAS)
         go_workers = min(3, max(1, self.cfg.jobs))
         with concurrent.futures.ThreadPoolExecutor(max_workers=go_workers) as pool:
-            futs = [pool.submit(self.ensure_go_tool, bin_name, mod, cgo) for bin_name, mod, cgo in self.GO_TOOLS]
+            futs = [pool.submit(self.ensure_go_tool, bin_name, mod, cgo) for bin_name, mod, cgo in go_targets]
             for fut in concurrent.futures.as_completed(futs):
                 try:
                     fut.result()
                 except Exception as exc:
                     self.logger.log(f"[AVISO] Erro em go install paralelo: {exc}")
-        self.ensure_binary_tools()
         self.ensure_pipx_tools()
         self.ensure_helpers_and_wordlists()
         enrich_path()
@@ -2143,7 +2324,7 @@ def stage_08_urls(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
     if unique_urls and command_exists("gf"):
         gf_dir = cfg.dirs["11_gf"]
         for pat in ("xss", "sqli", "ssrf", "lfi", "redirect", "idor", "rce", "debug_logic", "s3-buckets", "aws-keys"):
-            out_gf = gf_dir / f"{pat}.txt"
+            out_gf = gf_dir / f"gf-{pat}.txt"
             run_cmd(
                 cfg, ckpt, logger, stage, f"gf-{pat}",
                 ["gf", pat],
@@ -2213,6 +2394,7 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
     logger.log(f"[09_js] URLs JS ativas: {len(live_js)} (baixando ate {cfg.max_js_files})")
 
     # Download paralelo controlado com manifesto (arquivo -> URL original)
+    js_files_dir.mkdir(parents=True, exist_ok=True)
     manifest_file = js_files_dir / "manifest.tsv"
     existing_manifest: dict[str, str] = {}
     if manifest_file.exists():
@@ -2652,8 +2834,6 @@ def stage_12_files_dirs(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
     if selected_targets and wl_pool:
         wl = wl_pool[0]
         if command_exists("ffuf"):
-            ffuf_dir = out_dir / "ffuf"
-            ffuf_dir.mkdir(parents=True, exist_ok=True)
             for idx, base in enumerate(selected_targets, start=1):
                 if STOP_EVENT.is_set():
                     break
@@ -2664,7 +2844,7 @@ def stage_12_files_dirs(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
                         "ffuf", "-u", f"{base}/FUZZ", "-w", str(wl), "-ac",
                         "-mc", "200,201,204,301,302,401,403,405",
                         "-t", str(min(cfg.threads, 30)), "-rate", str(cfg.rate_limit),
-                        "-s", "-of", "json", "-o", str(ffuf_dir / f"{slug}.json"),
+                        "-s", "-of", "json", "-o", str(out_dir / f"ffuf-{slug}.json"),
                     ],
                     timeout=1800,
                 )
@@ -2871,7 +3051,7 @@ def stage_14_reports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         "|---:|---:|---:|---:|---:|---:|",
         f"| {sev_counts['critical']} | {sev_counts['high']} | {sev_counts['medium']} | {sev_counts['low']} | {sev_counts['info']} | {sev_counts['unknown']} |",
         "",
-        f"## Novos Ativos Nesta Execucao (`{d['diffs'].relative_to(cfg.output_dir)}`)",
+        f"## Novos Ativos Nesta Execucao (Run `{cfg.run_id}`)",
         "",
         "| Tipo | Novos |",
         "|---|---:|",
@@ -3004,7 +3184,8 @@ Variaveis de ambiente opcionais:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("target", nargs="?", help="Dominio alvo (FQDN, ex: exemplo.com)")
-    p.add_argument("--install-only", action="store_true", help="Instala/atualiza todas as ferramentas e encerra")
+    p.add_argument("--install-only", action="store_true", help="Instala/atualiza apenas o nucleo enxuto de ferramentas e encerra")
+    p.add_argument("--install-extras", action="store_true", help="Inclui extras opcionais pesados (chromium, gowitness, massdns, puredns, etc.)")
     p.add_argument("--no-update", action="store_true", help="Instala apenas ferramentas ausentes (nao atualiza existentes)")
     p.add_argument("--skip-install", action="store_true", help="Pula verificacao/instalacao de dependencias")
     p.add_argument("--verbose-install", action="store_true", help="Exibe saida detalhada da instalacao em tempo real")
@@ -3055,6 +3236,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             install_only=True,
             update_tools=not args.no_update,
             verbose_install=args.verbose_install,
+            install_extras=args.install_extras,
         )
         cfg.init_dirs(create=False)
         cfg.dirs["14_reports"].mkdir(parents=True, exist_ok=True)
@@ -3097,6 +3279,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         skip_install=args.skip_install,
         update_tools=not args.no_update,
         verbose_install=args.verbose_install,
+        install_extras=args.install_extras,
         force=args.force,
         reset_failed=args.reset_failed,
         only_stage=only_stage,
@@ -3138,7 +3321,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Registra referencias das wordlists encontradas sem copia-las
     wls = resolve_wordlists(cfg)
     for cat, paths in wls.items():
-        write_text(cfg.dirs["00_wordlists"] / f"{cat}-sources.txt", "\n".join(str(p) for p in paths) + ("\n" if paths else ""))
+        if paths:
+            write_text(cfg.dirs["00_wordlists"] / f"wordlists-{cat}.txt", "\n".join(str(p) for p in paths) + "\n")
 
     if cfg.only_stage:
         fn = dict(STAGE_LIST)[cfg.only_stage]
