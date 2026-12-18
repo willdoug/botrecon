@@ -597,8 +597,11 @@ def run_cmd(
             ckpt.mark_tool(stage, tool, "DONE", output=output_file)
             logger.log(f"[DONE] [{stage}/{tool}] ({time.monotonic() - start_ts:.1f}s)")
         else:
-            ckpt.mark_tool(stage, tool, "FAILED", reason=f"exit={rc}")
-            logger.log(f"[FAILED] [{stage}/{tool}] exit={rc}")
+            err_lines = [strip_ansi(l).strip() for l in (stderr_text or stdout_text).splitlines() if strip_ansi(l).strip()]
+            preview = err_lines[0][:180] if err_lines else ""
+            reason = f"exit={rc}: {preview}" if preview else f"exit={rc}"
+            ckpt.mark_tool(stage, tool, "FAILED", reason=reason)
+            logger.log(f"[FAILED] [{stage}/{tool}] {reason}")
         return rc, stdout_text
 
     except Exception as exc:
@@ -1586,14 +1589,35 @@ def stage_01_subdomains(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
         add_hosts(hosts)
 
     def task_amass() -> None:
+        if not command_exists("amass"):
+            return
         amass_out = out_dir / "amass.txt"
-        cmd = ["amass", "enum", "-d", cfg.target, "-timeout", "10", "-o", str(amass_out)]
-        cmd.insert(2, "-active" if cfg.profile == "deep" else "-passive")
-        run_cmd(cfg, ckpt, logger, stage, "amass", cmd, timeout=3600)
+        help_txt = ""
+        try:
+            hp = subprocess.run(["amass", "enum", "-h"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+            help_txt = hp.stdout or ""
+        except Exception:
+            pass
+        cmd = ["amass", "enum", "-d", cfg.target]
+        if cfg.profile == "deep" and "-active" in help_txt:
+            cmd.append("-active")
+        elif cfg.profile != "deep" and "-passive" in help_txt:
+            cmd.append("-passive")
+        if "-timeout" in help_txt:
+            cmd.extend(["-timeout", "10"])
+        use_o_flag = bool(re.search(r"(?:^|\s)-o(?:\s|,|$)", help_txt))
+        if use_o_flag:
+            cmd.extend(["-o", str(amass_out)])
+        _, out = run_cmd(
+            cfg, ckpt, logger, stage, "amass", cmd,
+            output_file=None if use_o_flag else amass_out,
+            timeout=3600,
+        )
         dom_re = re.compile(r"(?:[a-z0-9_-]+\.)+" + re.escape(cfg.target), re.I)
+        combined = out or ""
         if amass_out.exists():
-            text = amass_out.read_text(encoding="utf-8", errors="ignore")
-            add_hosts(dom_re.findall(text))
+            combined += "\n" + amass_out.read_text(encoding="utf-8", errors="ignore")
+        add_hosts(dom_re.findall(combined))
 
     def task_assetfinder() -> None:
         af_out = out_dir / "assetfinder.txt"
