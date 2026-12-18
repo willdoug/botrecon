@@ -526,14 +526,24 @@ def run_cmd(
         stderr_lines: list[str] = []
         stdout_done = False
         start_ts = time.monotonic()
+        last_progress = start_ts
+        progress_interval = 15.0
         timed_out = False
         interrupted = False
+
+        watch_file: Optional[Path] = output_file
+        if watch_file is None:
+            for idx, tok in enumerate(cmd[:-1]):
+                if str(tok) in ("-o", "--output", "--report-path", "-oN", "-w"):
+                    watch_file = Path(str(cmd[idx + 1]))
+                    break
 
         while not (stdout_done and stderr_done):
             if STOP_EVENT.is_set():
                 interrupted = True
                 break
-            if time.monotonic() - start_ts > timeout:
+            now_ts = time.monotonic()
+            if now_ts - start_ts > timeout:
                 timed_out = True
                 break
 
@@ -553,14 +563,41 @@ def run_cmd(
 
             if not stderr_done:
                 try:
-                    while True:
-                        eitem = err_q.get_nowait()
+                    if stdout_done:
+                        eitem = err_q.get(timeout=0.1)
                         if eitem is None:
                             stderr_done = True
-                            break
-                        stderr_lines.append(eitem.rstrip("\r\n"))
+                        else:
+                            stderr_lines.append(eitem.rstrip("\r\n"))
+                    else:
+                        while True:
+                            eitem = err_q.get_nowait()
+                            if eitem is None:
+                                stderr_done = True
+                                break
+                            stderr_lines.append(eitem.rstrip("\r\n"))
                 except queue.Empty:
                     pass
+
+            now_ts = time.monotonic()
+            if now_ts - last_progress >= progress_interval:
+                last_progress = now_ts
+                mins, secs = divmod(int(now_ts - start_ts), 60)
+                elap = f"{mins}m{secs:02d}s"
+                if watch_file is not None and watch_file.is_file():
+                    try:
+                        wlines = watch_file.read_bytes().count(b"\n")
+                    except OSError:
+                        wlines = 0
+                    logger.log(f"[PROGRESS] [{stage}/{tool}] {elap} | {wlines} linhas em {watch_file.name}")
+                elif stdout_lines:
+                    logger.log(f"[PROGRESS] [{stage}/{tool}] {elap} | {len(stdout_lines)} linhas capturadas")
+                else:
+                    last_err = next((strip_ansi(l).strip() for l in reversed(stderr_lines) if strip_ansi(l).strip()), "")
+                    if last_err:
+                        logger.log(f"[PROGRESS] [{stage}/{tool}] {elap} | {last_err[:100]}")
+                    else:
+                        logger.log(f"[PROGRESS] [{stage}/{tool}] {elap} | executando...")
 
             if stdout_done and stderr_done:
                 break
@@ -595,7 +632,15 @@ def run_cmd(
 
         if rc == 0 or accept_nonzero:
             ckpt.mark_tool(stage, tool, "DONE", output=output_file)
-            logger.log(f"[DONE] [{stage}/{tool}] ({time.monotonic() - start_ts:.1f}s)")
+            count_info = ""
+            if watch_file is not None and watch_file.is_file():
+                try:
+                    count_info = f" | {watch_file.read_bytes().count(b'\n')} linhas"
+                except OSError:
+                    pass
+            elif stdout_lines:
+                count_info = f" | {len(stdout_lines)} linhas"
+            logger.log(f"[DONE] [{stage}/{tool}] ({time.monotonic() - start_ts:.1f}s{count_info})")
         else:
             err_lines = [strip_ansi(l).strip() for l in (stderr_text or stdout_text).splitlines() if strip_ansi(l).strip()]
             preview = err_lines[0][:180] if err_lines else ""
@@ -1571,7 +1616,7 @@ def stage_01_subdomains(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
         sf_json = out_dir / "subfinder.jsonl"
         run_cmd(
             cfg, ckpt, logger, stage, "subfinder",
-            ["subfinder", "-d", cfg.target, "-all", "-recursive", "-oJ", "-cs", "-silent", "-o", str(sf_json)],
+            ["subfinder", "-d", cfg.target, "-all", "-recursive", "-oJ", "-cs", "-silent", "-duc", "-o", str(sf_json)],
             timeout=3600,
         )
         hosts: set[str] = set()
@@ -2448,10 +2493,14 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
             return None
 
     to_fetch = live_js[: cfg.max_js_files]
+    fetched_ok = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, max(2, cfg.jobs * 2))) as pool:
-        for res in pool.map(_fetch_one, to_fetch):
+        for idx, res in enumerate(pool.map(_fetch_one, to_fetch), start=1):
             if res:
                 existing_manifest[res[0]] = res[1]
+                fetched_ok += 1
+            if idx % 25 == 0 or idx == len(to_fetch):
+                logger.log(f"[PROGRESS] [09_js/download] {idx}/{len(to_fetch)} verificados ({fetched_ok} salvos)")
 
     write_text(
         manifest_file,
@@ -2612,9 +2661,11 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         else:
             ckpt.mark_tool(stage, "secretfinder", "RUNNING")
             sf_findings: list[str] = []
-            for jf in local_js:
+            for idx, jf in enumerate(local_js, start=1):
                 if STOP_EVENT.is_set():
                     break
+                if idx % 25 == 0 or idx == len(local_js):
+                    logger.log(f"[PROGRESS] [10_secrets/secretfinder] {idx}/{len(local_js)} arquivos JS analisados")
                 try:
                     proc = subprocess.run(
                         [*sf_cmd, "-i", str(jf), "-o", "cli"],
@@ -3354,7 +3405,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 130 if STOP_EVENT.is_set() else 0
 
     started = cfg.start_stage is None
-    for name, fn in STAGE_LIST:
+    total_stages = len(STAGE_LIST)
+    for stage_idx, (name, fn) in enumerate(STAGE_LIST, start=1):
         if STOP_EVENT.is_set():
             break
         if not started:
@@ -3362,6 +3414,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 started = True
             else:
                 continue
+        logger.log(f"[ETAPA {stage_idx}/{total_stages}] {name}")
         try:
             fn(cfg, ckpt, logger)
         except Exception as exc:
