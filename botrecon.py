@@ -1978,6 +1978,7 @@ def stage_01_subdomains(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
         if not command_exists("amass"):
             return
         amass_out = out_dir / "amass.txt"
+        amass_raw = out_dir / "amass-raw.txt"
         help_txt = ""
         try:
             hp = subprocess.run(["amass", "enum", "-h"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
@@ -1991,19 +1992,78 @@ def stage_01_subdomains(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
             cmd.append("-passive")
         if "-timeout" in help_txt:
             cmd.extend(["-timeout", "10"])
+        if "-nocolor" in help_txt:
+            cmd.append("-nocolor")
         use_o_flag = bool(re.search(r"(?:^|\s)-o(?:\s|,|$)", help_txt))
         if use_o_flag:
-            cmd.extend(["-o", str(amass_out)])
+            cmd.extend(["-o", str(amass_raw)])
         _, out = run_cmd(
             cfg, ckpt, logger, stage, "amass", cmd,
-            output_file=None if use_o_flag else amass_out,
+            output_file=None,
             timeout=3600,
         )
-        dom_re = re.compile(r"(?:[a-z0-9_-]+\.)+" + re.escape(cfg.target), re.I)
+        if STOP_EVENT.is_set():
+            return
+
+        dom_re = re.compile(r"(?<![a-z0-9-])(?:[a-z0-9_-]+\.)+" + re.escape(cfg.target) + r"(?![a-z0-9.-])", re.I)
         combined = out or ""
-        if amass_out.exists():
-            combined += "\n" + amass_out.read_text(encoding="utf-8", errors="ignore")
-        add_hosts(dom_re.findall(combined))
+        if use_o_flag and amass_raw.exists():
+            combined += "\n" + amass_raw.read_text(encoding="utf-8", errors="ignore")
+
+        # Amass v5 grava resultados no banco OAM local e imprime apenas "Session Scope" no enum;
+        # extrai subdominios reais via `amass subs` (v5) ou `amass db` (v4).
+        subs_help = ""
+        try:
+            sp = subprocess.run(["amass", "subs", "-h"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+            subs_help = sp.stdout or ""
+        except Exception:
+            pass
+        if "-d" in subs_help and "unknown" not in subs_help.lower():
+            subs_cmd = ["amass", "subs", "-d", cfg.target]
+            if "-names" in subs_help:
+                subs_cmd.append("-names")
+            if "-nocolor" in subs_help:
+                subs_cmd.append("-nocolor")
+            _, subs_out = run_cmd(
+                cfg, ckpt, logger, stage, "amass-subs", subs_cmd,
+                timeout=600, accept_nonzero=True,
+            )
+            if subs_out:
+                combined += "\n" + subs_out
+            if not dom_re.findall(combined) and "-show" in subs_help:
+                _, show_out = run_cmd(
+                    cfg, ckpt, logger, stage, "amass-subs-show",
+                    ["amass", "subs", "-d", cfg.target, "-show"],
+                    timeout=600, accept_nonzero=True,
+                )
+                if show_out:
+                    combined += "\n" + show_out
+        elif not dom_re.findall(combined):
+            db_help = ""
+            try:
+                dp = subprocess.run(["amass", "db", "-h"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+                db_help = dp.stdout or ""
+            except Exception:
+                pass
+            if "-d" in db_help and "-names" in db_help and "unknown" not in db_help.lower():
+                _, db_out = run_cmd(
+                    cfg, ckpt, logger, stage, "amass-db",
+                    ["amass", "db", "-names", "-d", cfg.target],
+                    timeout=600, accept_nonzero=True,
+                )
+                if db_out:
+                    combined += "\n" + db_out
+
+        amass_hosts = sorted({
+            normalize_host(h)
+            for h in dom_re.findall(combined)
+            if cfg.valid_target_host(h)
+        })
+        write_fresh_unique(amass_hosts, amass_out)
+        add_hosts(amass_hosts)
+        if use_o_flag and amass_raw.exists():
+            amass_raw.unlink(missing_ok=True)
+        logger.log(f"[01_subdomains] Amass subdominios extraidos: {len(amass_hosts)}")
 
     def task_assetfinder() -> None:
         af_out = out_dir / "assetfinder.txt"
