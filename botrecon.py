@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import email.utils
 import hashlib
 import json
 import os
@@ -35,7 +36,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -55,6 +56,9 @@ def enrich_path() -> None:
     home = Path.home()
     candidates = [
         Path("/usr/local/go/bin"),
+        Path("/usr/lib/go/bin"),
+        Path("/opt/go/bin"),
+        Path("/snap/bin"),
         Path("/usr/local/bin"),
         Path("/root/go/bin"),
         Path("/root/.pdtm/go/bin"),
@@ -63,11 +67,54 @@ def enrich_path() -> None:
         home / ".local" / "bin",
         home / ".local" / "go" / "bin",
     ]
+    if platform.system().lower() == "linux" and Path("/home").is_dir():
+        for user_dir in sorted(Path("/home").iterdir()):
+            if not user_dir.is_dir():
+                continue
+            for sub in ("go/bin", ".pdtm/go/bin", ".local/bin", ".local/go/bin"):
+                p = user_dir / sub
+                if p.is_dir():
+                    candidates.append(p)
     sep = os.pathsep
     current = os.environ.get("PATH", "").split(sep)
     additions = [str(p) for p in candidates if str(p) not in current]
     if additions:
         os.environ["PATH"] = sep.join(additions + current)
+
+
+def find_go_binary() -> Optional[str]:
+    """Locate the Go binary even if installed outside root's default PATH."""
+    found = shutil.which("go")
+    if found:
+        return found
+    exe_name = "go.exe" if os.name == "nt" else "go"
+    search_paths: list[Path] = []
+    goroot = os.environ.get("GOROOT")
+    if goroot:
+        search_paths.append(Path(goroot) / "bin" / exe_name)
+    search_paths.extend([
+        Path("/usr/local/go/bin") / exe_name,
+        Path("/usr/bin") / exe_name,
+        Path("/opt/go/bin") / exe_name,
+        Path("/snap/bin") / exe_name,
+        Path.home() / ".local" / "go" / "bin" / exe_name,
+    ])
+    if platform.system().lower() == "linux":
+        if Path("/usr/lib").is_dir():
+            for p in sorted(Path("/usr/lib").glob("go*/bin/go"), reverse=True):
+                search_paths.append(p)
+        if Path("/home").is_dir():
+            for p in sorted(Path("/home").glob("*/.local/go/bin/go")):
+                search_paths.append(p)
+    for cand in search_paths:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            parent = str(cand.parent)
+            sep = os.pathsep
+            current = os.environ.get("PATH", "").split(sep)
+            if parent not in current:
+                os.environ["PATH"] = parent + sep + os.environ.get("PATH", "")
+            return str(cand)
+    return None
 
 
 def now_str() -> str:
@@ -605,7 +652,7 @@ class ToolInstaller:
         ("subzy", "github.com/PentestPad/subzy@latest", None),
         ("gowitness", "github.com/sensepost/gowitness@latest", None),
         ("ffuf", "github.com/ffuf/ffuf/v2@latest", None),
-        ("jsluice", "github.com/BishopFox/jsluice/cmd/jsluice@latest", None),
+        ("jsluice", "github.com/BishopFox/jsluice/cmd/jsluice@latest", "1"),
         ("mantra", "github.com/Brosck/mantra@latest", None),
         ("gitleaks", "github.com/gitleaks/gitleaks/v8@latest", None),
         ("dalfox", "github.com/hahwul/dalfox/v2@latest", None),
@@ -750,22 +797,58 @@ class ToolInstaller:
             return False
 
     def _download(self, url: str, dest: Path, timeout: int = 120) -> bool:
+        dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "reconbot/2026"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 with dest.open("wb") as fh:
                     shutil.copyfileobj(resp, fh)
-            return dest.exists() and dest.stat().st_size > 0
+            if dest.exists() and dest.stat().st_size > 0:
+                return True
         except Exception as exc:
-            append_text(self.log_path, f"[DOWNLOAD ERR] {url}: {exc}\n")
-            return False
+            append_text(self.log_path, f"[DOWNLOAD ERR urllib] {url}: {exc}\n")
+        if command_exists("curl"):
+            rc = self._exec(["curl", "-fsSL", "--max-time", str(timeout), "-o", str(dest), url], timeout=timeout + 15)
+            if rc == 0 and dest.exists() and dest.stat().st_size > 0:
+                return True
+        return False
+
+    def sync_system_clock(self) -> None:
+        if not self.is_linux:
+            return
+        http_date = ""
+        for url in ("http://deb.debian.org", "http://google.com"):
+            try:
+                req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "reconbot/2026"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    http_date = resp.headers.get("Date", "")
+                    if http_date:
+                        break
+            except Exception:
+                continue
+        if not http_date:
+            return
+        try:
+            remote_dt = email.utils.parsedate_to_datetime(http_date)
+            if remote_dt.tzinfo is None:
+                remote_dt = remote_dt.replace(tzinfo=timezone.utc)
+            local_dt = datetime.now(timezone.utc)
+            drift_sec = abs((remote_dt - local_dt).total_seconds())
+            if drift_sec > 120:
+                self.logger.log(f"[DEPS] Desvio de relogio detectado ({int(drift_sec // 60)} min). Sincronizando...")
+                if (hasattr(os, "geteuid") and os.geteuid() == 0) or self.sudo:
+                    self._exec(self.sudo + ["date", "-u", "-s", http_date], timeout=15)
+                    if command_exists("timedatectl"):
+                        self._exec(self.sudo + ["timedatectl", "set-ntp", "true"], timeout=15)
+                    self.logger.log(f"[DEPS] Relogio sincronizado para: {now_str()}")
+        except Exception as exc:
+            append_text(self.log_path, f"[CLOCK SYNC ERR] {exc}\n")
 
     def install_sys_packages(self) -> None:
         if not self.is_linux:
             self.logger.log("[DEPS] Sistema nao-Linux detectado; pulando pacotes apt/dnf/pacman.")
             return
-        self.logger.log("[DEPS] Verificando pacotes base do sistema...")
+        self.logger.log("[DEPS] Verificando pacotes base do sistema e bibliotecas de compilacao...")
         if command_exists("apt-get"):
             env_apt = {
                 "DEBIAN_FRONTEND": "noninteractive",
@@ -777,9 +860,11 @@ class ToolInstaller:
                 "-o", "Dpkg::Options::=--force-confold",
             ]
             base_pkgs = [
-                "git", "curl", "wget", "jq", "unzip", "tar", "ca-certificates",
-                "build-essential", "gcc", "make", "pkg-config", "libpcap-dev",
-                "python3", "python3-pip", "python3-venv", "pipx", "prips", "nmap",
+                "git", "curl", "wget", "jq", "unzip", "tar", "gzip", "ca-certificates",
+                "build-essential", "gcc", "g++", "make", "pkg-config",
+                "libpcap-dev", "libssl-dev", "libffi-dev", "libxml2-dev", "libxslt1-dev",
+                "python3", "python3-dev", "python3-pip", "python3-venv", "pipx",
+                "prips", "nmap",
             ]
             missing_pkgs = [p for p in base_pkgs if not self._dpkg_installed(p)]
             if not command_exists("massdns") and not self._dpkg_installed("massdns"):
@@ -807,8 +892,10 @@ class ToolInstaller:
                 self.sudo
                 + [
                     "dnf", "install", "-y", "-q",
-                    "git", "curl", "wget", "jq", "unzip", "tar", "gcc", "make",
-                    "pkgconfig", "libpcap-devel", "python3", "python3-pip", "pipx", "nmap", "chromium",
+                    "git", "curl", "wget", "jq", "unzip", "tar", "gzip", "gcc", "gcc-c++", "make",
+                    "pkgconfig", "libpcap-devel", "openssl-devel", "libffi-devel",
+                    "libxml2-devel", "libxslt-devel", "python3", "python3-devel", "python3-pip",
+                    "pipx", "nmap", "chromium",
                 ]
             )
         elif command_exists("pacman"):
@@ -816,8 +903,9 @@ class ToolInstaller:
                 self.sudo
                 + [
                     "pacman", "-Sy", "--noconfirm", "--needed",
-                    "git", "curl", "wget", "jq", "unzip", "tar", "base-devel",
-                    "libpcap", "python", "python-pip", "python-pipx", "nmap", "chromium",
+                    "git", "curl", "wget", "jq", "unzip", "tar", "gzip", "base-devel",
+                    "libpcap", "openssl", "libffi", "libxml2", "libxslt",
+                    "python", "python-pip", "python-pipx", "nmap", "chromium",
                 ]
             )
 
@@ -835,10 +923,13 @@ class ToolInstaller:
 
     def ensure_go_toolchain(self) -> None:
         need_go = True
-        if command_exists("go"):
-            res = subprocess.run(["go", "version"], capture_output=True, text=True)
-            m = re.search(r"go1\.(\d+)", res.stdout or "")
+        go_bin = find_go_binary()
+        if go_bin:
+            res = subprocess.run([go_bin, "version"], capture_output=True, text=True)
+            ver_line = (res.stdout or "").strip()
+            m = re.search(r"go1\.(\d+)", ver_line)
             if m and int(m.group(1)) >= 22:
+                self.logger.log(f"[DEPS] Go OK: {go_bin} ({ver_line})")
                 need_go = False
         if not need_go or not self.is_linux:
             return
@@ -847,39 +938,119 @@ class ToolInstaller:
         if not arch:
             self.logger.log(f"[AVISO] Arquitetura {mach} nao suportada para auto-instalacao do Go.")
             return
+        go_ver = ""
         try:
             with urllib.request.urlopen("https://go.dev/VERSION?m=text", timeout=30) as resp:
                 go_ver = resp.read().decode("utf-8", errors="ignore").splitlines()[0].strip()
         except Exception as exc:
-            self.logger.log(f"[AVISO] Falha ao consultar versao do Go: {exc}")
-            return
-        self.logger.log(f"[DEPS] Instalando Go ({go_ver} linux-{arch})...")
-        with tempfile.TemporaryDirectory() as tmp:
-            tgz = Path(tmp) / "go.tar.gz"
-            if not self._download(f"https://go.dev/dl/{go_ver}.linux-{arch}.tar.gz", tgz, timeout=300):
-                self.logger.log("[AVISO] Falha ao baixar tarball do Go.")
-                return
-            if self.bin_dir == Path("/usr/local/bin"):
-                self._exec(self.bin_sudo + ["rm", "-rf", "/usr/local/go"])
-                self._exec(self.bin_sudo + ["tar", "-C", "/usr/local", "-xzf", str(tgz)])
-            else:
-                local_go = Path.home() / ".local" / "go"
-                shutil.rmtree(local_go, ignore_errors=True)
-                with tarfile.open(tgz, "r:gz") as tf:
-                    tf.extractall(Path.home() / ".local")
+            self.logger.log(f"[AVISO] Falha ao consultar go.dev via urllib ({exc}); tentando curl...")
+            if command_exists("curl"):
+                res = subprocess.run(["curl", "-fsSL", "--max-time", "20", "https://go.dev/VERSION?m=text"], capture_output=True, text=True)
+                if res.returncode == 0 and res.stdout:
+                    go_ver = res.stdout.splitlines()[0].strip()
+
+        if go_ver:
+            self.logger.log(f"[DEPS] Instalando Go ({go_ver} linux-{arch})...")
+            with tempfile.TemporaryDirectory() as tmp:
+                tgz = Path(tmp) / "go.tar.gz"
+                staging = Path(tmp) / "staging"
+                staging.mkdir(parents=True, exist_ok=True)
+                if self._download(f"https://go.dev/dl/{go_ver}.linux-{arch}.tar.gz", tgz, timeout=300):
+                    try:
+                        with tarfile.open(tgz, "r:gz") as tf:
+                            tf.extractall(staging)
+                    except Exception as exc:
+                        self.logger.log(f"[AVISO] Falha ao extrair tarball do Go: {exc}")
+                    if (staging / "go" / "bin" / "go").is_file():
+                        if self.bin_dir == Path("/usr/local/bin"):
+                            self._exec(self.bin_sudo + ["rm", "-rf", "/usr/local/go"])
+                            self._exec(self.bin_sudo + ["mv", str(staging / "go"), "/usr/local/go"])
+                            self._exec(self.bin_sudo + ["ln", "-sf", "/usr/local/go/bin/go", "/usr/local/bin/go"])
+                            self._exec(self.bin_sudo + ["ln", "-sf", "/usr/local/go/bin/gofmt", "/usr/local/bin/gofmt"])
+                            profile_sh = Path("/etc/profile.d/reconbot-path.sh")
+                            try:
+                                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                                    profile_sh.write_text(
+                                        'export PATH="/usr/local/go/bin:$HOME/.pdtm/go/bin:$HOME/go/bin:$HOME/.local/bin:$PATH"\n',
+                                        encoding="utf-8",
+                                    )
+                            except OSError:
+                                pass
+                        else:
+                            local_go = Path.home() / ".local" / "go"
+                            shutil.rmtree(local_go, ignore_errors=True)
+                            shutil.move(str(staging / "go"), str(local_go))
+                else:
+                    self.logger.log("[AVISO] Falha ao baixar tarball do Go.")
+
+        if not find_go_binary():
+            if command_exists("apt-get"):
+                self.logger.log("[DEPS] Tentando fallback golang-go via apt-get...")
+                env_apt = {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"}
+                self._exec(self.sudo + ["apt-get", "install", "-y", "-qq", "golang-go"], timeout=300, env_extra=env_apt)
+            elif command_exists("dnf"):
+                self._exec(self.sudo + ["dnf", "install", "-y", "-q", "golang"], timeout=300)
+            elif command_exists("pacman"):
+                self._exec(self.sudo + ["pacman", "-Sy", "--noconfirm", "--needed", "go"], timeout=300)
         enrich_path()
+        go_now = find_go_binary()
+        if go_now:
+            res = subprocess.run([go_now, "version"], capture_output=True, text=True)
+            self.logger.log(f"[DEPS] Go pronto: {go_now} ({(res.stdout or '').strip()})")
+
+    def ensure_pipx_runtime(self) -> None:
+        if not command_exists("pipx"):
+            self.logger.log("[DEPS] Instalando pipx...")
+            if self._exec([sys.executable, "-m", "pip", "install", "--user", "--break-system-packages", "pipx"]) != 0:
+                self._exec([sys.executable, "-m", "pip", "install", "--user", "pipx"])
+            enrich_path()
+        if command_exists("pipx"):
+            self._exec(["pipx", "ensurepath"])
+            enrich_path()
+
+    def verify_prerequisites(self) -> None:
+        go_bin = find_go_binary()
+        libpcap_ok = False
+        if command_exists("pkg-config"):
+            libpcap_ok = subprocess.run(["pkg-config", "--exists", "libpcap"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        elif self.is_linux and command_exists("dpkg-query"):
+            libpcap_ok = self._dpkg_installed("libpcap-dev")
+        chrome_ok = any(command_exists(c) for c in ("chromium", "chromium-browser", "google-chrome"))
+
+        checks = [
+            ("git", command_exists("git")),
+            ("curl", command_exists("curl")),
+            ("tar", command_exists("tar")),
+            ("unzip", command_exists("unzip")),
+            ("gcc", command_exists("gcc")),
+            ("g++", command_exists("g++")),
+            ("make", command_exists("make")),
+            ("pkg-config", command_exists("pkg-config")),
+            ("libpcap-dev", libpcap_ok),
+            ("python3", command_exists("python3") or bool(sys.executable)),
+            ("pipx", command_exists("pipx")),
+            ("go", bool(go_bin)),
+            ("massdns", command_exists("massdns")),
+            ("chromium", chrome_ok),
+        ]
+        ok_names = [n for n, ok in checks if ok]
+        miss_names = [n for n, ok in checks if not ok]
+        self.logger.log(f"[PREFLIGHT DEPS] {len(ok_names)}/{len(checks)} dependencias base OK: {', '.join(ok_names)}")
+        if miss_names:
+            self.logger.log(f"[PREFLIGHT DEPS] [AVISO] Dependencias ausentes ({len(miss_names)}): {', '.join(miss_names)}")
 
     def ensure_go_tool(self, bin_name: str, module: str, cgo: Optional[str] = None) -> None:
         if STOP_EVENT.is_set():
             return
         if command_exists(bin_name) and not self.cfg.update_tools:
             return
-        if not command_exists("go"):
+        go_bin = find_go_binary()
+        if not go_bin:
             self.logger.log(f"[AVISO] Go indisponivel; pulando {bin_name}.")
             return
         self.logger.log(f"[DEPS] Instalando/atualizando (go): {bin_name}")
         extra = {"CGO_ENABLED": cgo} if cgo is not None else None
-        rc = self._exec(["go", "install", "-v", module], timeout=600, env_extra=extra)
+        rc = self._exec([go_bin, "install", "-v", module], timeout=600, env_extra=extra)
         if rc == 0:
             self.logger.log(f"[DEPS] [OK] {bin_name}")
         else:
@@ -972,14 +1143,8 @@ class ToolInstaller:
 
     def ensure_pipx_tools(self) -> None:
         if not command_exists("pipx"):
-            if self._exec([sys.executable, "-m", "pip", "install", "--user", "--break-system-packages", "pipx"]) != 0:
-                self._exec([sys.executable, "-m", "pip", "install", "--user", "pipx"])
-            enrich_path()
-        if not command_exists("pipx"):
             self.logger.log("[AVISO] pipx indisponivel; pulando instalacao de ferramentas Python CLI.")
             return
-        self._exec(["pipx", "ensurepath"])
-        enrich_path()
         for bin_name, spec, pkg_name in self.PIPX_TOOLS:
             if command_exists(bin_name) and not self.cfg.update_tools:
                 continue
@@ -1060,11 +1225,18 @@ class ToolInstaller:
 
     def run_all(self) -> None:
         self.logger.banner(
-            f"PREFLIGHT — INSTALACAO E ATUALIZACAO DE FERRAMENTAS (update={self.cfg.update_tools})"
+            f"FASE 1/2 — DEPENDENCIAS BASE (Clock, SO, CGO/Python, Go, pipx, massdns, chromium)"
         )
         enrich_path()
+        self.sync_system_clock()
         self.install_sys_packages()
         self.ensure_go_toolchain()
+        self.ensure_pipx_runtime()
+        self.verify_prerequisites()
+
+        self.logger.banner(
+            f"FASE 2/2 — INSTALACAO E ATUALIZACAO DE FERRAMENTAS (update={self.cfg.update_tools})"
+        )
         self.ensure_pd_tools()
         go_workers = min(3, max(1, self.cfg.jobs))
         with concurrent.futures.ThreadPoolExecutor(max_workers=go_workers) as pool:
