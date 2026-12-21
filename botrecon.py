@@ -15,11 +15,13 @@ Features:
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import email.utils
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import platform
 import queue
@@ -772,14 +774,2214 @@ def detect_dns_wildcard(domain: str, probes: int = 3) -> set[str]:
     return set()
 
 
+AGENTIC_SENSITIVE_PATHS: tuple[str, ...] = (
+    ".well-known/agent.json",
+    ".well-known/agent-card.json",
+    ".well-known/ai-plugin.json",
+    "v1/models",
+    "v1/assistants",
+    "v1/files",
+    "api/tags",
+    "api/ps",
+    "mcp",
+    "mcp/sse",
+    "collections",
+    "api/v1/collections",
+    "v1/schema",
+)
+
+DIAGNOSTIC_SENSITIVE_PATHS: tuple[str, ...] = (
+    "actuator/health",
+    "actuator/env",
+    "actuator/mappings",
+    "metrics",
+    "healthz",
+    "debug/vars",
+    "graphql",
+    "api/graphql",
+    "v1/graphql",
+    ".well-known/openid-configuration",
+    ".well-known/jwks.json",
+    ".well-known/apple-app-site-association",
+    ".well-known/assetlinks.json",
+)
+
+AI_SECRET_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    ("ASI03", "openai-api-key", re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}\b")),
+    ("ASI03", "anthropic-api-key", re.compile(r"\bsk-ant-api03-[A-Za-z0-9_-]{20,}\b")),
+    ("ASI03", "google-ai-key", re.compile(r"\bAIzaSy[0-9A-Za-z_-]{33}\b")),
+    ("ASI03", "huggingface-token", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
+    ("ASI03", "groq-api-key", re.compile(r"\bgsk_[A-Za-z0-9]{40,}\b")),
+    ("ASI03", "perplexity-api-key", re.compile(r"\bpplx-[A-Za-z0-9]{32,}\b")),
+    ("ASI03", "xai-api-key", re.compile(r"\bxai-[A-Za-z0-9]{40,}\b")),
+    ("ASI03", "replicate-token", re.compile(r"\br8_[A-Za-z0-9]{30,}\b")),
+    ("ASI03", "langsmith-api-key", re.compile(r"\blsv2_(?:pt|sk)_[a-f0-9]{32}_[a-f0-9]{10}\b")),
+)
+
+
+_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    "example", "dummy", "placeholder", "your_", "your-", "sample",
+    "changeme", "replace_me", "insert_", "fake_", "mock_", "xxxx",
+    "000000", "123456", "abcdef", "test_key", "testkey",
+)
+
+
+def shannon_entropy(value: str) -> float:
+    """Compute Shannon entropy (bits/char) to filter low-entropy placeholder strings."""
+    if not value:
+        return 0.0
+    freq: dict[str, int] = {}
+    for ch in value:
+        freq[ch] = freq.get(ch, 0) + 1
+    n = len(value)
+    return -sum((c / n) * math.log2(c / n) for c in freq.values())
+
+
+def is_placeholder_secret(value: str, min_entropy: float = 3.0) -> bool:
+    """Return True if value looks like a placeholder/example or has very low entropy."""
+    v = value.strip()
+    if len(v) < 12:
+        return True
+    low = v.lower()
+    if any(m in low for m in _PLACEHOLDER_MARKERS):
+        return True
+    if len(set(v)) <= 4:
+        return True
+    if "://" not in v and shannon_entropy(v) < min_entropy:
+        return True
+    return False
+
+
+def extract_secret_context(text: str, pos: int) -> str:
+    """Extract nearby variable/key name (e.g. NEXT_PUBLIC_*, SECRET_*) before a match."""
+    window = text[max(0, pos - 64):pos]
+    m = re.search(r"([A-Za-z_][A-Za-z0-9_.-]{2,48})\s*[:=]\s*[\"'`]?\s*$", window)
+    return m.group(1) if m else ""
+
+
+def inspect_jwt_passive(token: str) -> tuple[str, str]:
+    """Passively decode JWT payload (Base64URL) to classify role/issuer/expiration without network calls."""
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        return "LIKELY", "jwt"
+    try:
+        pad = "=" * (-len(parts[1]) % 4)
+        payload_raw = base64.urlsafe_b64decode(parts[1] + pad)
+        payload = json.loads(payload_raw.decode("utf-8", errors="ignore"))
+        if not isinstance(payload, dict):
+            return "LIKELY", "jwt"
+    except Exception:
+        return "LIKELY", "jwt"
+
+    role = str(payload.get("role") or "").strip().lower()
+    iss = str(payload.get("iss") or "").strip()[:40]
+    exp = payload.get("exp")
+    exp_tag = ""
+    if isinstance(exp, (int, float)):
+        exp_tag = "expired" if exp < time.time() else "active"
+
+    meta_parts = [p for p in (f"role={role}" if role else "", f"iss={iss}" if iss else "", exp_tag) if p]
+    meta = ",".join(meta_parts) or "jwt-decoded"
+    if role in ("service_role", "admin", "supabase_admin"):
+        return "CONFIRMED", meta
+    if role == "anon":
+        return "INFO", meta
+    return "LIKELY", meta
+
+
+def extract_openapi_endpoints(base_url: str, body: bytes) -> list[str]:
+    """Parse confirmed OpenAPI/Swagger JSON and extract concrete METHOD path (params) entries."""
+    try:
+        obj = json.loads(body.decode("utf-8", errors="ignore"))
+    except Exception:
+        return []
+    if not isinstance(obj, dict) or not isinstance(obj.get("paths"), dict):
+        return []
+    results: set[str] = set()
+    base = base_url.rstrip("/")
+    valid_methods = {"get", "post", "put", "patch", "delete", "head", "options"}
+    for path_key, path_item in obj["paths"].items():
+        if not isinstance(path_key, str) or not isinstance(path_item, dict):
+            continue
+        p_norm = path_key if path_key.startswith("/") else "/" + path_key
+        for method, op in path_item.items():
+            ml = str(method).lower()
+            if ml not in valid_methods:
+                continue
+            params: list[str] = []
+            if isinstance(op, dict) and isinstance(op.get("parameters"), list):
+                for prm in op["parameters"]:
+                    if isinstance(prm, dict) and prm.get("name"):
+                        params.append(str(prm["name"]))
+            suffix = f" [params: {','.join(params[:12])}]" if params else ""
+            results.add(f"{ml.upper()} {base}{p_norm}{suffix}")
+    return sorted(results)
+
+
+def analyze_local_sourcemaps(js_dir: Path) -> list[str]:
+    """Extract original non-vendor source paths from downloaded .map files."""
+    if not js_dir.is_dir():
+        return []
+    sources: set[str] = set()
+    for mf in sorted(js_dir.glob("*.map")):
+        try:
+            data = json.loads(mf.read_bytes()[:4_194_304].decode("utf-8", errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
+            continue
+        for src in data["sources"]:
+            s = str(src).strip()
+            if not s or "node_modules" in s.lower() or "webpack/runtime" in s.lower():
+                continue
+            sources.add(f"{mf.name}\t{s}")
+    return sorted(sources)
+
+
+def deduplicate_urls_semantically(urls: Iterable[str]) -> list[str]:
+    """Deduplicate URLs by normalizing numeric IDs and UUIDs in path segments."""
+    uuid_re = re.compile(r"/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=/|$)", re.I)
+    num_re = re.compile(r"/\d+(?=/|$)")
+    seen_sigs: set[str] = set()
+    kept: list[str] = []
+    for u in urls:
+        u_s = str(u).strip()
+        if not u_s:
+            continue
+        try:
+            parsed = urllib.parse.urlparse(u_s)
+        except ValueError:
+            continue
+        norm_path = num_re.sub("/{id}", uuid_re.sub("/{uuid}", parsed.path or ""))
+        q_keys = sorted({k.strip().lower() for k, _ in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if k.strip()})
+        sig = f"{parsed.scheme}://{parsed.netloc}{norm_path}?{','.join(q_keys)}"
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        kept.append(u_s)
+    return sorted(kept)
+
+
+def detect_dangling_cnames(dns_jsonl: Path, max_checks: int = 200) -> set[str]:
+    """Check CNAME targets from dnsx.jsonl for NXDOMAIN/unresolvable dangling records."""
+    rows: set[str] = set()
+    if not dns_jsonl.exists():
+        return rows
+
+    pairs: set[tuple[str, str]] = set()
+    for line in read_lines(dns_jsonl):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        host = normalize_host(str(rec.get("host") or ""))
+        if not host:
+            continue
+        for c in rec.get("cname") or []:
+            target = normalize_host(str(c))
+            if target and target != host:
+                pairs.add((host, target))
+
+    def _check_pair(pair: tuple[str, str]) -> Optional[str]:
+        host, target = pair
+        try:
+            socket.getaddrinfo(target, None)
+            return None
+        except socket.gaierror:
+            return f"CONFIRMED\t{host}\t{target}\tNXDOMAIN/unresolvable-cname-target"
+        except OSError:
+            return None
+
+    checked = sorted(pairs)[:max_checks]
+    if checked:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for res in pool.map(_check_pair, checked):
+                if res:
+                    rows.add(res)
+    return rows
+
+
+
+def scan_js_for_ai_secrets(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> list[tuple[str, str, str, str, str]]:
+    """Scan local JS/map bundles for AI/LLM provider credentials (OWASP ASI03 / LLM02) with entropy/placeholder filtering."""
+    hits: list[tuple[str, str, str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for asi_cat, rule_name, rx in AI_SECRET_PATTERNS:
+            for m in rx.finditer(text):
+                val = m.group(0).strip()
+                if is_placeholder_secret(val):
+                    continue
+                key = (rule_name, jf.name, val)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ctx = extract_secret_context(text, m.start())
+                masked = f"{val[:12]}...{val[-4:]}" if len(val) > 20 else val
+                detail = f"CONFIRMED | {masked}" + (f" | var={ctx}" if ctx else "")
+                hits.append((asi_cat, rule_name, origin, jf.name, detail))
+    return hits
+
+
+def scan_js_for_llm_agentic_indicators(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> tuple[set[str], set[str]]:
+    """Static JS analysis for OWASP Agentic (ASI05/ASI09/ASI10) and LLM 2026 (LLM08/LLM10) indicators."""
+    asi_rows: set[str] = set()
+    llm_rows: set[str] = set()
+
+    ai_context_re = re.compile(
+        r"\b(?:openai|anthropic|langchain|langgraph|langfuse|llamaindex|chatcompletions|systemPrompt|system_prompt|assistant|copilot|mcp|ollama|vllm|litellm)\b",
+        re.I,
+    )
+    sys_prompt_re = re.compile(
+        r"(?:systemPrompt|system_prompt|systemInstruction|system_instruction)\s*[:=]\s*[\"'`][^\"'`]{20,}",
+        re.I,
+    )
+    code_exec_re = re.compile(
+        r"\b(?:code_interpreter|codeInterpreter|execute_code|executeCode|run_python|runPython|bash_tool|shell_tool|sandbox_exec|e2b)\b",
+        re.I,
+    )
+    hitl_bypass_re = re.compile(
+        r"\b(?:autoApprove|auto_approve|skipConfirmation|skip_confirmation)\s*[:=]\s*true\b|\b(?:requireApproval|require_approval|humanInTheLoop|human_in_the_loop)\s*[:=]\s*false\b",
+        re.I,
+    )
+    rogue_auto_re = re.compile(
+        r"\b(?:autonomousMode|autonomous_mode|autoExecute|auto_execute|selfReplicate|unboundedLoop|backgroundAgent)\b",
+        re.I,
+    )
+    unsafe_sink_re = re.compile(
+        r"\b(?:dangerouslySetInnerHTML|\.innerHTML\s*=|\beval\s*\(|new\s+Function\s*\()",
+        re.I,
+    )
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not ai_context_re.search(text):
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        if sys_prompt_re.search(text):
+            llm_rows.add(f"LLM08\tjs-system-prompt-exposed\t{origin}\tSystem prompt literal in {jf.name}")
+        if code_exec_re.search(text):
+            asi_rows.add(f"ASI05\tjs-code-execution-tool\t{origin}\tCode execution/sandbox tool reference in {jf.name}")
+        if hitl_bypass_re.search(text):
+            asi_rows.add(f"ASI09\tjs-hitl-bypass-flag\t{origin}\tAuto-approve/HITL-disabled flag in {jf.name}")
+        if rogue_auto_re.search(text):
+            asi_rows.add(f"ASI10\tjs-autonomous-agent-flag\t{origin}\tAutonomous/background agent config in {jf.name}")
+        if unsafe_sink_re.search(text):
+            llm_rows.add(f"LLM10\tjs-unsafe-output-sink\t{origin}\tUnsafe DOM/eval sink in AI-related bundle {jf.name}")
+
+    return asi_rows, llm_rows
+
+
+CLOUD_BAAS_DB_SECRET_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    # Supabase
+    ("supabase", "supabase-pat", re.compile(r"\bsbp_[a-f0-9]{40}\b")),
+    ("supabase", "supabase-secret-key", re.compile(r"\bsb_secret_[A-Za-z0-9_-]{20,}\b")),
+    ("supabase", "supabase-publishable-key", re.compile(r"\bsb_publishable_[A-Za-z0-9_-]{20,}\b")),
+    ("supabase", "supabase-jwt-key", re.compile(r"\beyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b")),
+    # Vercel / Netlify / PaaS
+    ("vercel", "vercel-blob-rw-token", re.compile(r"\bvercel_blob_rw_[A-Za-z0-9_-]{16,}\b")),
+    ("vercel", "vercel-token-assign", re.compile(r"(?:VERCEL_TOKEN|VERCEL_API_TOKEN|VERCEL_OIDC_TOKEN)\s*[:=]\s*[\"'`][A-Za-z0-9._-]{20,}[\"'`]")),
+    ("netlify", "netlify-pat", re.compile(r"\bnfp_[A-Za-z0-9]{36,}\b")),
+    ("render", "render-api-key", re.compile(r"\brnd_[A-Za-z0-9]{24,}\b")),
+    ("flyio", "flyio-token", re.compile(r"\b(?:fo1_[A-Za-z0-9_-]{30,}|FlyV1\s+fm2_[A-Za-z0-9+/=_-]{30,})\b")),
+    ("cloudflare", "cloudflare-api-token-assign", re.compile(r"(?:CLOUDFLARE_API_TOKEN|CF_API_TOKEN|R2_SECRET_ACCESS_KEY)\s*[:=]\s*[\"'`][A-Za-z0-9._-]{20,}[\"'`]")),
+    # Online Databases & Connection Strings
+    ("database", "postgres-uri", re.compile(r"\bpostgres(?:ql)?://[^\s\"'`<>@]+:[^\s\"'`<>@]+@[^\s\"'`<>]+", re.I)),
+    ("database", "mysql-uri", re.compile(r"\bmysql2?://[^\s\"'`<>@]+:[^\s\"'`<>@]+@[^\s\"'`<>]+", re.I)),
+    ("database", "mongodb-uri", re.compile(r"\bmongodb(?:\+srv)?://[^\s\"'`<>@]+:[^\s\"'`<>@]+@[^\s\"'`<>]+", re.I)),
+    ("database", "redis-uri", re.compile(r"\brediss?://[^\s\"'`<>@]*:[^\s\"'`<>@]+@[^\s\"'`<>]+", re.I)),
+    ("database", "libsql-turso-uri", re.compile(r"\blibsql://[A-Za-z0-9._-]+\.turso\.io\b", re.I)),
+    ("planetscale", "planetscale-token", re.compile(r"\bpscale_(?:tkn|pw|oauth)_[A-Za-z0-9._-]{20,}\b")),
+    ("neon", "neon-api-key", re.compile(r"\bnapi_[A-Za-z0-9]{32,}\b")),
+    ("xata", "xata-api-key", re.compile(r"\bxau_[A-Za-z0-9]{32,}\b")),
+    ("upstash", "upstash-token-assign", re.compile(r"(?:UPSTASH_REDIS_REST_TOKEN|UPSTASH_VECTOR_REST_TOKEN)\s*[:=]\s*[\"'`][A-Za-z0-9=._-]{20,}[\"'`]")),
+    ("hasura", "hasura-admin-secret", re.compile(r"(?:x-hasura-admin-secret|HASURA_GRAPHQL_ADMIN_SECRET)\s*[:=]\s*[\"'`][A-Za-z0-9._-]{12,}[\"'`]", re.I)),
+    # Cloud / Auth / Payments / Messaging
+    ("aws", "aws-access-key-id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("clerk", "clerk-secret-key", re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{24,}\b")),
+    ("stripe", "stripe-restricted-or-webhook", re.compile(r"\b(?:rk_live_[A-Za-z0-9]{24,}|whsec_[A-Za-z0-9]{24,})\b")),
+    ("resend", "resend-api-key", re.compile(r"\bre_[A-Za-z0-9_]{24,}\b")),
+    ("sendgrid", "sendgrid-api-key", re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b")),
+    ("posthog", "posthog-key", re.compile(r"\bph[cx]_[A-Za-z0-9]{30,}\b")),
+    ("sentry", "sentry-dsn", re.compile(r"https://[a-f0-9]{32}@[a-z0-9.-]+\.ingest(?:\.[a-z]+)?\.sentry\.io/\d+", re.I)),
+    ("github", "github-token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{36}|gho_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,})\b")),
+    ("slack", "slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{20,}\b")),
+    ("telegram", "telegram-bot-token", re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b")),
+)
+
+CLOUD_BAAS_DB_ENDPOINT_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    # BaaS / Online DBs
+    ("supabase", "supabase-project", re.compile(r"https?://[a-z0-9-]+\.supabase\.(?:co|in)(?:/[^\s\"'`<>]*)?", re.I)),
+    ("firebase", "firebase-rtdb", re.compile(r"https?://[a-z0-9-]+\.(?:firebaseio\.com|firebasedatabase\.app)(?:/[^\s\"'`<>]*)?", re.I)),
+    ("firebase", "firebase-hosting-storage", re.compile(r"https?://(?:[a-z0-9-]+\.(?:firebaseapp\.com|web\.app)|firebasestorage\.googleapis\.com/v0/b/[a-z0-9._-]+)", re.I)),
+    ("neon", "neon-postgres-host", re.compile(r"\b[a-z0-9.-]+\.neon\.tech\b", re.I)),
+    ("planetscale", "planetscale-host", re.compile(r"\b[a-z0-9.-]+\.psdb\.cloud\b", re.I)),
+    ("upstash", "upstash-endpoint", re.compile(r"https?://[a-z0-9-]+\.upstash\.io(?:/[^\s\"'`<>]*)?", re.I)),
+    ("convex", "convex-deployment", re.compile(r"https?://[a-z0-9-]+\.convex\.(?:cloud|site)(?:/[^\s\"'`<>]*)?", re.I)),
+    ("turso", "turso-db", re.compile(r"(?:https?|libsql)://[a-z0-9.-]+\.turso\.io(?:/[^\s\"'`<>]*)?", re.I)),
+    ("appwrite", "appwrite-endpoint", re.compile(r"https?://(?:cloud\.appwrite\.io|[a-z0-9.-]*appwrite[a-z0-9.-]*)/v1(?:/[^\s\"'`<>]*)?", re.I)),
+    ("hasura", "hasura-graphql", re.compile(r"https?://[a-z0-9-]+\.hasura\.app(?:/[^\s\"'`<>]*)?", re.I)),
+    ("cockroachdb", "cockroachdb-cloud", re.compile(r"\b[a-z0-9.-]+\.cockroachlabs\.cloud\b", re.I)),
+    ("xata", "xata-db", re.compile(r"https?://[a-z0-9.-]+\.xata\.sh(?:/[^\s\"'`<>]*)?", re.I)),
+    ("algolia", "algolia-search", re.compile(r"https?://[a-z0-9-]+(?:-dsn)?\.algolia(?:net)?\.(?:net|com)(?:/[^\s\"'`<>]*)?", re.I)),
+    # PaaS / Hosting / Edge (Vercel & similares)
+    ("vercel", "vercel-app-or-blob", re.compile(r"https?://[a-z0-9.-]+\.(?:vercel\.app|vercel-storage\.com|public\.blob\.vercel-storage\.com)(?:/[^\s\"'`<>]*)?", re.I)),
+    ("netlify", "netlify-app-or-fn", re.compile(r"https?://[a-z0-9-]+\.netlify\.app(?:/[^\s\"'`<>]*)?", re.I)),
+    ("cloudflare", "cloudflare-workers-pages-r2", re.compile(r"https?://[a-z0-9.-]+\.(?:workers\.dev|pages\.dev|r2\.dev|r2\.cloudflarestorage\.com)(?:/[^\s\"'`<>]*)?", re.I)),
+    ("render", "render-service", re.compile(r"https?://[a-z0-9-]+\.onrender\.com(?:/[^\s\"'`<>]*)?", re.I)),
+    ("railway", "railway-service", re.compile(r"https?://[a-z0-9.-]+\.(?:up\.railway\.app|railway\.app)(?:/[^\s\"'`<>]*)?", re.I)),
+    ("flyio", "flyio-app", re.compile(r"https?://[a-z0-9-]+\.fly\.dev(?:/[^\s\"'`<>]*)?", re.I)),
+    ("heroku", "heroku-app", re.compile(r"https?://[a-z0-9-]+\.herokuapp\.com(?:/[^\s\"'`<>]*)?", re.I)),
+    ("deno", "deno-deploy", re.compile(r"https?://[a-z0-9-]+\.deno\.dev(?:/[^\s\"'`<>]*)?", re.I)),
+    ("replit", "replit-app", re.compile(r"https?://[a-z0-9.-]+\.(?:repl\.co|replit\.app)(?:/[^\s\"'`<>]*)?", re.I)),
+    # Cloud Storage & API Gateways
+    ("aws", "aws-s3-or-apigw", re.compile(r"https?://(?:[a-z0-9.-]+\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com|s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com/[a-z0-9._-]+|[a-z0-9]+\.execute-api\.[a-z0-9-]+\.amazonaws\.com)(?:/[^\s\"'`<>]*)?", re.I)),
+    ("gcp", "gcs-bucket", re.compile(r"https?://(?:storage\.googleapis\.com/[a-z0-9._-]+|[a-z0-9._-]+\.storage\.googleapis\.com)(?:/[^\s\"'`<>]*)?", re.I)),
+    ("azure", "azure-blob", re.compile(r"https?://[a-z0-9-]+\.blob\.core\.windows\.net(?:/[^\s\"'`<>]*)?", re.I)),
+    ("auth", "auth0-or-clerk", re.compile(r"https?://[a-z0-9.-]+\.(?:auth0\.com|clerk\.accounts\.dev)(?:/[^\s\"'`<>]*)?", re.I)),
+)
+
+
+def scan_js_for_cloud_baas_db(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> tuple[list[tuple[str, str, str, str, str]], set[str]]:
+    """Scan local JS/map bundles for Cloud/PaaS/BaaS/DB secrets, connection strings, and endpoints."""
+    secret_hits: list[tuple[str, str, str, str, str]] = []
+    endpoint_rows: set[str] = set()
+    seen_secrets: set[tuple[str, str, str]] = set()
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+
+        for provider, rule_name, rx in CLOUD_BAAS_DB_SECRET_PATTERNS:
+            for m in rx.finditer(text):
+                val = m.group(0).strip()
+                if is_placeholder_secret(val):
+                    continue
+                key = (rule_name, jf.name, val)
+                if key in seen_secrets:
+                    continue
+                seen_secrets.add(key)
+                ctx = extract_secret_context(text, m.start())
+                masked = f"{val[:16]}...{val[-4:]}" if len(val) > 24 else val
+                if rule_name == "supabase-jwt-key":
+                    conf, jwt_meta = inspect_jwt_passive(val)
+                    detail = f"{conf} | {masked} | {jwt_meta}" + (f" | var={ctx}" if ctx else "")
+                else:
+                    conf = "INFO" if (ctx and ctx.upper().startswith(("NEXT_PUBLIC_", "VITE_", "REACT_APP_"))) else "CONFIRMED"
+                    detail = f"{conf} | {masked}" + (f" | var={ctx}" if ctx else "")
+                secret_hits.append((provider, rule_name, origin, jf.name, detail))
+
+        for provider, kind, rx in CLOUD_BAAS_DB_ENDPOINT_PATTERNS:
+            for m in rx.findall(text):
+                ep = str(m).strip().rstrip(".,;)]}")
+                if ep:
+                    endpoint_rows.add(f"{provider}\t{kind}\t{ep}\t{origin}")
+
+    return secret_hits, endpoint_rows
+
+
+def classify_cloud_baas_db_surface(
+    urls: Iterable[str],
+    endpoints: Iterable[str],
+) -> set[str]:
+    """Identify Vercel, Supabase, Firebase, online DBs, and PaaS/Cloud endpoints from collected URLs/endpoints."""
+    rows: set[str] = set()
+    for item in list(urls) + list(endpoints):
+        s = str(item).strip()
+        if not s:
+            continue
+        for provider, kind, rx in CLOUD_BAAS_DB_ENDPOINT_PATTERNS:
+            m = rx.search(s)
+            if m:
+                rows.add(f"{provider}\t{kind}\t{m.group(0).rstrip('.,;)]}')}\turl-surface")
+        low = s.lower()
+        if "/.netlify/functions/" in low:
+            rows.add(f"netlify\tnetlify-function\t{s}\turl-surface")
+        if "/_next/data/" in low:
+            rows.add(f"vercel\tnextjs-data-route\t{s}\turl-surface")
+        if any(p in low for p in ("/rest/v1/", "/auth/v1/", "/storage/v1/", "/functions/v1/")):
+            rows.add(f"supabase\tsupabase-api-path\t{s}\turl-surface")
+        if "/api/collections" in low:
+            rows.add(f"pocketbase\tpocketbase-api\t{s}\turl-surface")
+    return rows
+
+
+def extract_framework_routes_from_js(js_dir: Path) -> list[str]:
+    """Extract frontend routes from Next.js (_buildManifest/_ssgManifest), Nuxt, and Vite bundles."""
+    if not js_dir.is_dir():
+        return []
+    routes: set[str] = set()
+    sorted_pages_re = re.compile(r"sortedPages\s*:\s*\[((?:\s*[\"'`][^\"'`]+[\"'`]\s*,?)+)\s*\]", re.S)
+    route_str_re = re.compile(r"[\"'`](/[A-Za-z0-9_.\-\[\]/]+)[\"'`]")
+    path_prop_re = re.compile(r"\bpath\s*:\s*[\"'`](/[A-Za-z0-9_.\-:\[\]/*]+)[\"'`]")
+
+    for jf in sorted(js_dir.glob("*.js")):
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        for m in sorted_pages_re.findall(text):
+            for r in route_str_re.findall(m):
+                if len(r) <= 120:
+                    routes.add(r)
+        if "__BUILD_MANIFEST" in text or "__SSG_MANIFEST" in text or "createRouter" in text or "createBrowserRouter" in text:
+            for r in path_prop_re.findall(text):
+                if len(r) <= 120 and not r.startswith(("/_next/static/", "/static/")):
+                    routes.add(r)
+    return sorted(routes)
+
+
+def parse_confirmed_env_vars(url: str, body: bytes) -> list[str]:
+    """Parse confirmed HTTP 200 .env body into classified KEY=VALUE rows (CONFIRMED vs INFO)."""
+    rows: list[str] = []
+    secret_key_re = re.compile(r"(?:SECRET|KEY|TOKEN|PASS|PWD|AUTH|CRED|PRIVATE|DSN|URI|URL)", re.I)
+    for raw in body.decode("utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip("\"'")
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{1,64}$", k) or not v:
+            continue
+        is_pub = k.upper().startswith(("NEXT_PUBLIC_", "VITE_", "REACT_APP_", "PUBLIC_"))
+        is_sec = bool(secret_key_re.search(k)) and not is_pub
+        if is_sec and not is_placeholder_secret(v, min_entropy=2.5):
+            conf = "CONFIRMED"
+        else:
+            conf = "INFO"
+        masked = f"{v[:10]}...{v[-4:]}" if len(v) > 18 else v
+        rows.append(f"{conf}\t{k}\t{masked}\t{url}")
+    return rows
+
+
+def probe_graphql_introspection(
+    url: str,
+    timeout: int = 8,
+    extra_headers: Optional[Iterable[str]] = None,
+) -> Optional[str]:
+    """Validate GraphQL endpoint and check if __schema introspection is enabled (read-only query)."""
+    payload = json.dumps({"query": "{__schema{queryType{name}mutationType{name}}}"}).encode("utf-8")
+    req_headers = {"User-Agent": "Mozilla/5.0", "Content-Type": "application/json", "Accept": "application/json"}
+    for h in extra_headers or ():
+        if ":" in h:
+            k, v = h.split(":", 1)
+            if k.strip():
+                req_headers[k.strip()] = v.strip()
+    req = urllib.request.Request(url, data=payload, headers=req_headers, method="POST")
+    ctx = make_permissive_ssl_context()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            body = resp.read(32768).decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as err:
+        try:
+            body = err.read(16384).decode("utf-8", errors="ignore")
+        except Exception:
+            return None
+    except Exception:
+        return None
+    try:
+        obj = json.loads(body)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    data = obj.get("data")
+    if isinstance(data, dict) and isinstance(data.get("__schema"), dict):
+        qt = (data["__schema"].get("queryType") or {}).get("name") or "?"
+        mt = (data["__schema"].get("mutationType") or {}).get("name") or "none"
+        return f"CONFIRMED\tintrospection-enabled\t{url}\tqueryType={qt},mutationType={mt}"
+    if isinstance(obj.get("errors"), list) and obj["errors"]:
+        return f"INFO\tgraphql-detected-introspection-disabled\t{url}\terrors={len(obj['errors'])}"
+    return None
+
+
+def verify_cors_reflection(
+    http_jsonl: Path,
+    extra_headers: Optional[Iterable[str]] = None,
+    max_checks: int = 40,
+) -> set[str]:
+    """Validate Origin reflection with ACAC=true on hosts that already returned CORS headers."""
+    rows: set[str] = set()
+    if not http_jsonl.exists():
+        return rows
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for line in read_lines(http_jsonl):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        url = str(rec.get("url") or "").strip()
+        if not url or url in seen or int(rec.get("status_code") or 0) <= 0:
+            continue
+        raw_hdrs = rec.get("header")
+        if not isinstance(raw_hdrs, dict):
+            continue
+        low_keys = {str(k).strip().lower().replace("_", "-") for k in raw_hdrs.keys()}
+        if "access-control-allow-origin" in low_keys or "access-control-allow-credentials" in low_keys:
+            seen.add(url)
+            candidates.append(url)
+
+    probe_origin = "https://cors-check.invalid"
+    ctx = make_permissive_ssl_context()
+
+    def _check(url: str) -> Optional[str]:
+        req_headers = {"User-Agent": "Mozilla/5.0", "Origin": probe_origin}
+        for h in extra_headers or ():
+            if ":" in h:
+                k, v = h.split(":", 1)
+                if k.strip():
+                    req_headers[k.strip()] = v.strip()
+        req = urllib.request.Request(url, headers=req_headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                acao = str(resp.headers.get("Access-Control-Allow-Origin", "") or "").strip()
+                acac = str(resp.headers.get("Access-Control-Allow-Credentials", "") or "").strip().lower()
+        except urllib.error.HTTPError as err:
+            if not err.headers:
+                return None
+            acao = str(err.headers.get("Access-Control-Allow-Origin", "") or "").strip()
+            acac = str(err.headers.get("Access-Control-Allow-Credentials", "") or "").strip().lower()
+        except Exception:
+            return None
+        if acao == probe_origin and acac == "true":
+            return f"CONFIRMED\tcors-origin-reflected-with-credentials\t{url}\tACAO={acao};ACAC=true"
+        if acao == probe_origin:
+            return f"LIKELY\tcors-origin-reflected\t{url}\tACAO={acao}"
+        return None
+
+    selected = candidates[:max_checks]
+    if selected:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            for res in pool.map(_check, selected):
+                if res:
+                    rows.add(res)
+    return rows
+
+
+
+def mine_csp_intelligence(http_jsonl: Path) -> tuple[set[str], set[str]]:
+    """Mine Content-Security-Policy headers from httpx.jsonl for hidden third-party domains and weak directives."""
+    domains: set[str] = set()
+    weaknesses: set[str] = set()
+    if not http_jsonl.exists():
+        return domains, weaknesses
+    host_re = re.compile(r"^(?:https?://)?(\*?\.[a-z0-9.-]+\.[a-z]{2,}|[a-z0-9.-]+\.[a-z]{2,})(?::\d+)?(?:/.*)?$", re.I)
+    for line in read_lines(http_jsonl):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        url = str(rec.get("url") or "").strip()
+        raw_hdrs = rec.get("header")
+        if not url or not isinstance(raw_hdrs, dict):
+            continue
+        csp = ""
+        for k, v in raw_hdrs.items():
+            if str(k).strip().lower().replace("_", "-") == "content-security-policy":
+                csp = "; ".join(str(x) for x in v) if isinstance(v, list) else str(v)
+                break
+        if not csp:
+            continue
+        for directive in csp.split(";"):
+            parts = directive.strip().split()
+            if len(parts) < 2:
+                continue
+            dname = parts[0].lower()
+            vals = parts[1:]
+            for tok in vals:
+                t_clean = tok.strip().strip("'\"")
+                if dname in ("script-src", "default-src") and t_clean.lower() in ("unsafe-inline", "unsafe-eval", "*", "data:"):
+                    weaknesses.add(f"CONFIRMED\t{dname}:{t_clean.lower()}\t{url}\tPermissive CSP directive")
+                if dname == "frame-ancestors" and t_clean == "*":
+                    weaknesses.add(f"CONFIRMED\tframe-ancestors:*\t{url}\tWildcard framing allowed")
+                m = host_re.match(t_clean)
+                if m:
+                    h = normalize_host(m.group(1))
+                    if h and "." in h:
+                        domains.add(f"{dname}\t{h}\t{url}")
+    return domains, weaknesses
+
+
+def parse_oidc_jwks_metadata(url: str, body: bytes) -> list[str]:
+    """Extract structured OIDC discovery or JWKS metadata from confirmed HTTP 200 responses."""
+    try:
+        obj = json.loads(body.decode("utf-8", errors="ignore"))
+    except Exception:
+        return []
+    if not isinstance(obj, dict):
+        return []
+    path_low = urllib.parse.urlparse(url).path.lower()
+    rows: list[str] = []
+    if path_low.endswith(".well-known/openid-configuration") and obj.get("issuer"):
+        iss = str(obj.get("issuer") or "")
+        grants = ",".join(str(g) for g in (obj.get("grant_types_supported") or [])[:8])
+        scopes = ",".join(str(s) for s in (obj.get("scopes_supported") or [])[:10])
+        jwks = str(obj.get("jwks_uri") or "")
+        rows.append(f"CONFIRMED\toidc-config\t{url}\tissuer={iss};grants={grants};scopes={scopes};jwks={jwks}")
+    elif path_low.endswith(".well-known/jwks.json") and isinstance(obj.get("keys"), list):
+        algs = sorted({str(k.get("alg") or k.get("kty") or "?") for k in obj["keys"] if isinstance(k, dict)})
+        kids = [str(k.get("kid") or "") for k in obj["keys"] if isinstance(k, dict) and k.get("kid")][:6]
+        rows.append(f"CONFIRMED\tjwks\t{url}\tkeys={len(obj['keys'])};algs={','.join(algs)};kids={','.join(kids)}")
+    return rows
+
+
+def extract_rbac_surface_from_js(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Statically extract roles, permissions, and feature flags referenced in frontend JS bundles."""
+    rows: set[str] = set()
+    role_re = re.compile(r"\b(?:role|userRole|accountType)\s*===?\s*[\"'`]([a-zA-Z0-9_:-]{2,32})[\"'`]")
+    perm_call_re = re.compile(r"\b(?:hasPermission|hasRole|checkPermission|canAccess|requireRole)\s*\(\s*[\"'`]([a-zA-Z0-9_.:-]{2,48})[\"'`]")
+    flag_re = re.compile(r"\b(?:featureFlags?|isEnabled|enableFeature)\s*(?:\.|\[|\()\s*[\"'`]?([a-zA-Z0-9_.-]{3,40})[\"'`]?")
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for m in set(role_re.findall(text)):
+            rows.add(f"role\t{m}\t{origin}\t{jf.name}")
+        for m in set(perm_call_re.findall(text)):
+            rows.add(f"permission\t{m}\t{origin}\t{jf.name}")
+        for m in set(flag_re.findall(text)):
+            if m.lower() not in ("get", "set", "has", "true", "false", "length"):
+                rows.add(f"feature-flag\t{m}\t{origin}\t{jf.name}")
+    return rows
+
+
+def detect_environment_drift(http_jsonl: Path) -> set[str]:
+    """Compare prod vs non-prod (dev/staging/qa/beta/preview) hosts for tech and security header drift."""
+    rows: set[str] = set()
+    if not http_jsonl.exists():
+        return rows
+    non_prod_re = re.compile(r"(?:^|[.-])(dev|stg|stage|staging|qa|uat|beta|sandbox|test|homolog|hml|preview)(?:[.-]|$)", re.I)
+    prod_tech: set[str] = set()
+    non_prod_hosts: list[tuple[str, str, set[str], bool]] = []
+
+    for line in read_lines(http_jsonl):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        url = str(rec.get("url") or "").strip()
+        if not url or int(rec.get("status_code") or 0) <= 0:
+            continue
+        host = normalize_host(url)
+        techs = {str(t).strip() for t in (rec.get("tech") or []) if str(t).strip()}
+        raw_hdrs = rec.get("header") if isinstance(rec.get("header"), dict) else {}
+        low_hdrs = {str(k).strip().lower().replace("_", "-") for k in raw_hdrs.keys()}
+        missing_csp_hsts = ("content-security-policy" not in low_hdrs) and ("strict-transport-security" not in low_hdrs)
+        m = non_prod_re.search(host)
+        if m:
+            non_prod_hosts.append((m.group(1).lower(), url, techs, missing_csp_hsts))
+        else:
+            prod_tech.update(techs)
+
+    for env_tag, url, techs, weak_hdrs in non_prod_hosts:
+        extra_tech = sorted(techs - prod_tech)
+        notes: list[str] = []
+        if extra_tech:
+            notes.append(f"extra_tech={','.join(extra_tech[:5])}")
+        if weak_hdrs:
+            notes.append("missing_csp_and_hsts")
+        rows.add(f"{env_tag}\t{url}\t{';'.join(notes) or 'non-prod-exposed'}")
+    return rows
+
+
+def build_asset_relationship_graph(dirs: dict[str, Path]) -> dict:
+    """Build correlated asset graph (hosts, CNAMEs, IPs, TLS SANs, tech, shared IP clusters)."""
+    nodes: dict[str, dict] = {}
+    edges: list[dict] = []
+    ip_to_hosts: dict[str, set[str]] = {}
+
+    dns_jsonl = dirs["02_dns"] / "dnsx.jsonl"
+    if dns_jsonl.exists():
+        for line in read_lines(dns_jsonl):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            host = normalize_host(str(rec.get("host") or ""))
+            if not host:
+                continue
+            node = nodes.setdefault(host, {"type": "host", "ips": [], "cnames": [], "tech": [], "urls": []})
+            for ip in rec.get("a") or []:
+                ip_s = str(ip).strip()
+                if ip_s:
+                    if ip_s not in node["ips"]:
+                        node["ips"].append(ip_s)
+                    ip_to_hosts.setdefault(ip_s, set()).add(host)
+                    edges.append({"from": host, "to": ip_s, "rel": "resolves_to"})
+            for cn in rec.get("cname") or []:
+                cn_s = normalize_host(str(cn))
+                if cn_s:
+                    if cn_s not in node["cnames"]:
+                        node["cnames"].append(cn_s)
+                    edges.append({"from": host, "to": cn_s, "rel": "cname_to"})
+
+    http_jsonl = dirs["06_http"] / "httpx.jsonl"
+    if http_jsonl.exists():
+        for line in read_lines(http_jsonl):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            url = str(rec.get("url") or "").strip()
+            host = normalize_host(url)
+            if not host:
+                continue
+            node = nodes.setdefault(host, {"type": "host", "ips": [], "cnames": [], "tech": [], "urls": []})
+            if url and url not in node["urls"]:
+                node["urls"].append(url)
+            for t in rec.get("tech") or []:
+                ts = str(t).strip()
+                if ts and ts not in node["tech"]:
+                    node["tech"].append(ts)
+
+    shared_clusters = {
+        ip: sorted(hosts) for ip, hosts in ip_to_hosts.items() if len(hosts) >= 2
+    }
+    return {
+        "total_hosts": len(nodes),
+        "total_edges": len(edges),
+        "shared_ip_clusters": shared_clusters,
+        "nodes": nodes,
+        "edges": edges[:5000],
+    }
+
+
+def lint_openapi_security(base_url: str, body: bytes) -> list[str]:
+    """Audit confirmed OpenAPI/Swagger JSON for unauthenticated write operations and sensitive schema fields."""
+    try:
+        obj = json.loads(body.decode("utf-8", errors="ignore"))
+    except Exception:
+        return []
+    if not isinstance(obj, dict) or not isinstance(obj.get("paths"), dict):
+        return []
+    has_global_sec = bool(obj.get("security"))
+    sensitive_props = {"role", "roles", "isadmin", "is_admin", "admin", "permissions", "balance", "price", "discount", "credit", "verified", "tier"}
+    write_methods = {"post", "put", "patch", "delete"}
+    rows: set[str] = set()
+    base = base_url.rstrip("/")
+
+    for path_key, path_item in obj["paths"].items():
+        if not isinstance(path_key, str) or not isinstance(path_item, dict):
+            continue
+        p_norm = path_key if path_key.startswith("/") else "/" + path_key
+        for method, op in path_item.items():
+            ml = str(method).lower()
+            if ml not in ("get", "post", "put", "patch", "delete") or not isinstance(op, dict):
+                continue
+            op_sec = op.get("security")
+            unauth = (op_sec == []) or (op_sec is None and not has_global_sec)
+            if unauth and ml in write_methods:
+                rows.add(f"LIKELY\tunauth-write-op\t{ml.upper()} {base}{p_norm}\tNo security scheme declared")
+            blob_props: set[str] = set()
+            for prm in op.get("parameters") or []:
+                if isinstance(prm, dict) and prm.get("name"):
+                    blob_props.add(str(prm["name"]).lower())
+            req_body = op.get("requestBody")
+            if isinstance(req_body, dict):
+                raw_rb = json.dumps(req_body, ensure_ascii=False).lower()
+                for sp in sensitive_props:
+                    if f'"{sp}"' in raw_rb:
+                        blob_props.add(sp)
+            hit_props = sorted(blob_props & sensitive_props)
+            if hit_props:
+                rows.add(f"INFO\tsensitive-input-field\t{ml.upper()} {base}{p_norm}\tfields={','.join(hit_props[:6])}")
+    return sorted(rows)
+
+
+def scan_internal_infra_leaks(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+    http_jsonl: Optional[Path] = None,
+) -> set[str]:
+    """Passively detect internal hostnames (.internal/.local/.corp), RFC1918 IPs, and internal tooling URLs."""
+    rows: set[str] = set()
+    internal_host_re = re.compile(r"\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:internal|local|corp|lan|intranet|private)\b", re.I)
+    rfc1918_re = re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b")
+    tooling_re = re.compile(r"https?://[a-z0-9.-]*(?:jira|confluence|gitlab|artifactory|jenkins|sonarqube|kibana|argocd)[a-z0-9.-]*(?:/[^\s\"'`<>]*)?", re.I)
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for h in set(internal_host_re.findall(text)):
+            rows.add(f"internal-domain\t{h.lower()}\t{origin}")
+        for ip in set(rfc1918_re.findall(text)):
+            rows.add(f"rfc1918-ip\t{ip}\t{origin}")
+        for u in set(tooling_re.findall(text)):
+            rows.add(f"internal-tool-url\t{u.rstrip('.,;)]}')}\t{origin}")
+
+    if http_jsonl is not None and http_jsonl.exists():
+        for line in read_lines(http_jsonl):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            url = str(rec.get("url") or "").strip()
+            hdr_blob = json.dumps(rec.get("header") or {}, ensure_ascii=False)
+            for ip in set(rfc1918_re.findall(hdr_blob)):
+                rows.add(f"rfc1918-header-leak\t{ip}\t{url}")
+    return rows
+
+
+def inventory_third_party_scripts(
+    js_urls: Iterable[str],
+    csp_domains_file: Path,
+    target_domain: str,
+) -> set[str]:
+    """Inventory external third-party script origins outside the target domain."""
+    rows: set[str] = set()
+    td = normalize_host(target_domain)
+    for u in js_urls:
+        h = normalize_host(u)
+        if h and h != td and not h.endswith("." + td):
+            rows.add(f"js-url\t{h}\t{u}")
+    for line in read_lines(csp_domains_file):
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[0].strip().lower() in ("script-src", "script-src-elem"):
+            h = normalize_host(parts[1])
+            if h and h != td and not h.endswith("." + td):
+                rows.add(f"csp-script-src\t{h}\t{parts[2]}")
+    return rows
+
+
+def correlate_risk_chains(dirs: dict[str, Path], asset_graph: dict) -> set[str]:
+    """Correlate validated findings across layers to surface compound risk chains."""
+    chains: set[str] = set()
+    non_prod_re = re.compile(r"(?:^|[.-])(dev|stg|stage|staging|qa|uat|beta|sandbox|test|homolog|hml|preview)(?:[.-]|$)", re.I)
+
+    # Chain 1: Prod + Non-prod sharing same IP cluster
+    for ip, hosts in (asset_graph.get("shared_ip_clusters") or {}).items():
+        non_prods = [h for h in hosts if non_prod_re.search(h)]
+        prods = [h for h in hosts if not non_prod_re.search(h)]
+        if non_prods and prods:
+            chains.add(f"HIGH\tshared-ip-prod-nonprod\t{ip}\tprod={','.join(prods[:3])};nonprod={','.join(non_prods[:3])}")
+
+    # Chain 2: Confirmed CORS reflection + weak cookies on same host
+    cors_hosts: set[str] = set()
+    for row in read_lines(dirs["06_http"] / "cors-confirmed.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 3 and parts[0] == "CONFIRMED":
+            cors_hosts.add(normalize_host(parts[2]))
+    weak_cookie_hosts: set[str] = set()
+    for row in read_lines(dirs["06_http"] / "security-headers-audit.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 4 and "cookie-missing-" in parts[2]:
+            weak_cookie_hosts.add(normalize_host(parts[3]))
+    for h in sorted(cors_hosts & weak_cookie_hosts):
+        chains.add(f"HIGH\tcors-plus-weak-cookie\t{h}\tConfirmed CORS reflection with weak session cookie flags")
+
+    # Chain 3: Confirmed Cloud/BaaS secret + matching BaaS endpoint
+    sec_provs: set[str] = set()
+    for row in read_lines(dirs["10_secrets"] / "cloud-baas-db-secrets.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 5 and "CONFIRMED" in parts[4]:
+            sec_provs.add(parts[0].strip().lower())
+    ep_provs: set[str] = set()
+    for row in read_lines(dirs["11_endpoints"] / "cloud-baas-db-endpoints.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 3:
+            ep_provs.add(parts[0].strip().lower())
+    for prov in sorted(sec_provs & ep_provs):
+        chains.add(f"CRITICAL\tconfirmed-secret-plus-baas-endpoint\t{prov}\tBoth confirmed secret and live {prov} endpoint discovered")
+
+    # Chain 4: Non-prod host + exposed panel/docs or GraphQL introspection
+    drift_hosts = {normalize_host(r.split("\t")[1]) for r in read_lines(dirs["11_endpoints"] / "env-drift.tsv") if len(r.split("\t")) >= 2}
+    panel_hosts = {normalize_host(r.split("\t")[2]) for r in read_lines(dirs["06_http"] / "exposed-panels-docs.tsv") if len(r.split("\t")) >= 3 and r.startswith("CONFIRMED")}
+    gql_hosts = {normalize_host(r.split("\t")[2]) for r in read_lines(dirs["12_files_dirs"] / "graphql-confirmed.tsv") if len(r.split("\t")) >= 3 and r.startswith("CONFIRMED")}
+    for h in sorted(drift_hosts & (panel_hosts | gql_hosts)):
+        chains.add(f"HIGH\tnonprod-exposed-panel-or-graphql\t{h}\tNon-prod host exposes confirmed admin/docs panel or GraphQL introspection")
+
+    return chains
+
+
+def reconstruct_api_contracts_from_js(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> list[dict]:
+    """Reconstruct HTTP method, route, and JSON body keys from fetch()/axios calls in JS bundles."""
+    contracts: dict[tuple[str, str], dict] = {}
+    axios_re = re.compile(
+        r"\baxios\.(get|post|put|patch|delete)\s*\(\s*[\"'`]([^\"'`]{2,160})[\"'`](?:\s*,\s*\{([^}]{1,400})\})?",
+        re.I | re.S,
+    )
+    fetch_re = re.compile(
+        r"\bfetch\s*\(\s*[\"'`]([^\"'`]{2,160})[\"'`]\s*,\s*\{([^}]{1,500})\}",
+        re.I | re.S,
+    )
+    key_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{1,32})\s*:")
+    method_re = re.compile(r"\bmethod\s*:\s*[\"'`](GET|POST|PUT|PATCH|DELETE)[\"'`]", re.I)
+
+    def _record(method: str, route: str, keys: list[str], origin: str) -> None:
+        r = route.strip()
+        if not r.startswith(("/", "http://", "https://")):
+            return
+        k = (method.upper(), r)
+        entry = contracts.setdefault(k, {"method": method.upper(), "route": r, "body_keys": [], "sources": []})
+        for bk in keys:
+            if bk not in entry["body_keys"] and bk.lower() not in ("headers", "method", "body", "credentials", "mode"):
+                entry["body_keys"].append(bk)
+        if origin not in entry["sources"] and len(entry["sources"]) < 5:
+            entry["sources"].append(origin)
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for m in axios_re.finditer(text):
+            meth, route, body_blob = m.group(1), m.group(2), m.group(3) or ""
+            _record(meth, route, key_re.findall(body_blob)[:12], origin)
+        for m in fetch_re.finditer(text):
+            route, opts_blob = m.group(1), m.group(2) or ""
+            mm = method_re.search(opts_blob)
+            meth = mm.group(1) if mm else "GET"
+            _record(meth, route, key_re.findall(opts_blob)[:12], origin)
+
+    return sorted(contracts.values(), key=lambda c: (c["route"], c["method"]))
+
+
+def scan_js_taint_candidates(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Detect source-to-sink proximity windows in JS bundles (reduces isolated-sink false positives)."""
+    rows: set[str] = set()
+    source_re = re.compile(
+        r"\b(location\.search|location\.hash|URLSearchParams|document\.referrer|window\.name|event\.data)\b"
+    )
+    sink_re = re.compile(
+        r"\b(innerHTML\s*=|outerHTML\s*=|dangerouslySetInnerHTML|document\.write\s*\(|location\.href\s*=|eval\s*\(|postMessage\s*\()"
+    )
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for sm in source_re.finditer(text):
+            win_start = max(0, sm.start() - 120)
+            win_end = min(len(text), sm.end() + 400)
+            window = text[win_start:win_end]
+            for km in sink_re.finditer(window):
+                src_name = sm.group(1)
+                sink_name = km.group(1).strip().rstrip("=(")
+                rows.add(f"LIKELY\t{src_name}->{sink_name}\t{jf.name}\t{origin}")
+    return rows
+
+
+def map_proxy_gateway_topology(http_jsonl: Path) -> set[str]:
+    """Map CDN -> API Gateway -> Backend proxy chain per host from httpx.jsonl headers."""
+    rows: set[str] = set()
+    if not http_jsonl.exists():
+        return rows
+    layer_markers: tuple[tuple[str, str], ...] = (
+        ("cf-ray", "Cloudflare"),
+        ("x-amz-cf-id", "AWS-CloudFront"),
+        ("x-vercel-id", "Vercel-Edge"),
+        ("x-served-by", "Fastly/Varnish"),
+        ("x-azure-ref", "Azure-FrontDoor"),
+        ("x-envoy-upstream-service-time", "Envoy-Gateway"),
+        ("x-kong-proxy-latency", "Kong-Gateway"),
+        ("x-amzn-requestid", "AWS-APIGateway"),
+        ("via", "Proxy-Via"),
+    )
+    for line in read_lines(http_jsonl):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        url = str(rec.get("url") or "").strip()
+        raw_hdrs = rec.get("header")
+        if not url or not isinstance(raw_hdrs, dict):
+            continue
+        low_hdrs = {str(k).strip().lower().replace("_", "-"): str(v) for k, v in raw_hdrs.items()}
+        chain: list[str] = []
+        for hk, label in layer_markers:
+            if hk in low_hdrs:
+                chain.append(label)
+        srv = low_hdrs.get("server", "").strip()
+        if srv:
+            chain.append(f"Server:{srv[:40]}")
+        if chain:
+            rows.add(f"{normalize_host(url)}\t{url}\t{' -> '.join(chain)}")
+    return rows
+
+
+def map_tenant_boundaries(
+    urls: Iterable[str],
+    endpoints: Iterable[str],
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Identify multi-tenant isolation parameters and headers across URLs, endpoints, and JS."""
+    rows: set[str] = set()
+    tenant_param_re = re.compile(r"\b(tenant_?id|org_?id|organization_?id|workspace_?id|account_?id|project_?id)\b", re.I)
+    tenant_hdr_re = re.compile(r"\b(X-Tenant-Id|X-Org-Id|X-Organization-Id|X-Workspace-Id|X-Account-Id)\b", re.I)
+
+    for item in list(urls) + list(endpoints):
+        s = str(item).strip()
+        if not s:
+            continue
+        m = tenant_param_re.search(s)
+        if m:
+            rows.add(f"url-param\t{m.group(1).lower()}\t{s}")
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for hm in set(tenant_hdr_re.findall(text)):
+            rows.add(f"js-header\t{hm}\t{origin}")
+    return rows
+
+
+def detect_shadow_apis(openapi_file: Path, endpoints_file: Path) -> set[str]:
+    """Diff JS-discovered API routes against confirmed OpenAPI endpoints to flag undocumented Shadow APIs."""
+    rows: set[str] = set()
+    if not openapi_file.exists() or not endpoints_file.exists():
+        return rows
+    doc_paths: set[str] = set()
+    for line in read_lines(openapi_file):
+        m = URL_RE.findall(line)
+        if m:
+            p = urllib.parse.urlparse(m[0]).path.rstrip("/").lower()
+            if p:
+                doc_paths.add(p)
+    if not doc_paths:
+        return rows
+    api_re = re.compile(r"^/(?:api|v\d+|internal|admin|graphql|rpc)/", re.I)
+    for ep in read_lines(endpoints_file):
+        p = urllib.parse.urlparse(ep).path if ep.startswith("http") else ep.split("?", 1)[0]
+        p_norm = p.rstrip("/").lower()
+        if api_re.search(p_norm) and p_norm not in doc_paths:
+            rows.add(f"LIKELY\t{ep}\tUndocumented in confirmed OpenAPI/Swagger")
+    return rows
+
+
+def scan_realtime_protocols_from_js(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Extract WebSocket URLs, Socket.IO events, gRPC-Web services, and EventSource (SSE) endpoints from JS."""
+    rows: set[str] = set()
+    ws_re = re.compile(r"wss?://[^\s\"'`<>]{4,180}", re.I)
+    sio_re = re.compile(r"\bsocket\.(?:emit|on)\s*\(\s*[\"'`]([a-zA-Z0-9_.:-]{2,48})[\"'`]")
+    grpc_re = re.compile(r"[\"'`](/[a-z0-9_.]+\.[A-Z][A-Za-z0-9_]+/[A-Z][A-Za-z0-9_]+)[\"'`]")
+    sse_re = re.compile(r"\bnew\s+EventSource\s*\(\s*[\"'`]([^\"'`]{2,160})[\"'`]")
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for u in set(ws_re.findall(text)):
+            rows.add(f"websocket\t{u.rstrip('.,;)]}')}\t{origin}")
+        for ev in set(sio_re.findall(text)):
+            rows.add(f"socketio-event\t{ev}\t{origin}")
+        for gp in set(grpc_re.findall(text)):
+            rows.add(f"grpc-web\t{gp}\t{origin}")
+        for se in set(sse_re.findall(text)):
+            rows.add(f"sse-eventsource\t{se}\t{origin}")
+    return rows
+
+
+def scan_trust_boundaries_from_js(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Identify postMessage handlers, wildcard postMessage targets, and OAuth redirect_uri flows in JS."""
+    rows: set[str] = set()
+    pm_listen_re = re.compile(r"addEventListener\s*\(\s*[\"'`]message[\"'`]\s*,")
+    pm_wild_re = re.compile(r"\.postMessage\s*\([^)]{1,180},\s*[\"'`]\*[\"'`]\s*\)")
+    oauth_cb_re = re.compile(r"\b(redirect_uri|oauth_callback|callback_url)\s*[:=]\s*[\"'`]([^\"'`]{4,160})[\"'`]", re.I)
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for m in pm_listen_re.finditer(text):
+            win = text[m.start():min(len(text), m.end() + 350)]
+            if ".origin" not in win:
+                rows.add(f"LIKELY\tpostmessage-no-origin-check\t{jf.name}\t{origin}")
+        if pm_wild_re.search(text):
+            rows.add(f"INFO\tpostmessage-wildcard-target\t{jf.name}\t{origin}")
+        for k, v in set(oauth_cb_re.findall(text)):
+            rows.add(f"INFO\t{k.lower()}\t{v}\t{origin}")
+    return rows
+
+
+def audit_dns_posture_and_saas(dns_jsonl: Path) -> set[str]:
+    """Passively audit SPF/DMARC/CAA posture and extract SaaS verification tokens from dnsx.jsonl."""
+    rows: set[str] = set()
+    if not dns_jsonl.exists():
+        return rows
+    saas_markers: tuple[tuple[str, str], ...] = (
+        ("google-site-verification=", "Google-Workspace"),
+        ("atlassian-domain-verification=", "Atlassian"),
+        ("stripe-verification=", "Stripe"),
+        ("openai-domain-verification=", "OpenAI"),
+        ("hubspot-developer-verification=", "HubSpot"),
+        ("MS=ms", "Microsoft-365"),
+        ("apple-domain-verification=", "Apple"),
+        ("facebook-domain-verification=", "Meta"),
+        ("docusign=", "DocuSign"),
+        ("notion-domain-verification=", "Notion"),
+        ("slack-domain-verification=", "Slack"),
+        ("miro-verification=", "Miro"),
+        ("figma-domain-verification=", "Figma"),
+    )
+    for line in read_lines(dns_jsonl):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        host = normalize_host(str(rec.get("host") or ""))
+        if not host:
+            continue
+        txts = [str(t) for t in (rec.get("txt") or [])]
+        caas = [str(c) for c in (rec.get("caa") or [])]
+        for t in txts:
+            tl = t.lower()
+            if tl.startswith("v=spf1") and ("+all" in tl or "?all" in tl):
+                rows.add(f"CONFIRMED\tpermissive-spf\t{host}\t{t[:120]}")
+            if tl.startswith("v=dmarc1") and "p=none" in tl:
+                rows.add(f"INFO\tdmarc-policy-none\t{host}\t{t[:120]}")
+            for prefix, saas in saas_markers:
+                if prefix.lower() in tl:
+                    rows.add(f"INFO\tsaas-dns-verification\t{host}\tsaas={saas}")
+        if txts and not caas and host.count(".") == 1:
+            rows.add(f"INFO\tmissing-caa\t{host}\tNo CAA record on apex domain")
+    return rows
+
+
+def audit_tls_crypto_posture(http_jsonl: Path) -> set[str]:
+    """Audit TLS cipher suites, private/internal CAs, and wildcard certs shared across prod & non-prod."""
+    rows: set[str] = set()
+    if not http_jsonl.exists():
+        return rows
+    weak_cipher_re = re.compile(r"(?:RC4|3DES|DES-CBC|NULL|EXPORT|_CBC_)", re.I)
+    non_prod_re = re.compile(r"(?:^|[.-])(dev|stg|stage|staging|qa|uat|beta|sandbox|homolog|hml|preview)(?:[.-]|$)", re.I)
+    cert_hosts: dict[str, set[str]] = {}
+
+    for line in read_lines(http_jsonl):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        url = str(rec.get("url") or "").strip()
+        tls = rec.get("tls")
+        if not url or not isinstance(tls, dict):
+            continue
+        host = normalize_host(url)
+        cipher = str(tls.get("cipher") or "").strip()
+        if cipher and weak_cipher_re.search(cipher):
+            rows.add(f"CONFIRMED\tweak-tls-cipher\t{url}\tcipher={cipher}")
+        issuer_org = " ".join(str(x) for x in (tls.get("issuer_org") or [])) if isinstance(tls.get("issuer_org"), list) else str(tls.get("issuer_org") or "")
+        issuer_cn = str(tls.get("issuer_cn") or "")
+        if any(m in f"{issuer_org} {issuer_cn}".lower() for m in ("internal", "corp", "local", "private", "intranet")):
+            rows.add(f"INFO\tinternal-ca-issuer\t{url}\tissuer={issuer_cn or issuer_org}")
+        cn = str(tls.get("subject_cn") or "").strip().lower()
+        if cn.startswith("*.") and host:
+            cert_hosts.setdefault(cn, set()).add(host)
+
+    for cn, hosts in cert_hosts.items():
+        non_prods = [h for h in hosts if non_prod_re.search(h)]
+        prods = [h for h in hosts if not non_prod_re.search(h)]
+        if non_prods and prods:
+            rows.add(f"LIKELY\twildcard-cert-shared-prod-nonprod\t{cn}\tprod={','.join(sorted(prods)[:3])};nonprod={','.join(sorted(non_prods)[:3])}")
+    return rows
+
+
+def scan_wasm_and_service_workers(
+    urls: Iterable[str],
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Identify WebAssembly (.wasm) modules and Service Worker registrations across URLs and JS."""
+    rows: set[str] = set()
+    wasm_url_re = re.compile(r"\.wasm(?:\?|$)", re.I)
+    sw_url_re = re.compile(r"(?:^|/)(?:sw|service[-_]?worker|workbox-[a-z0-9.-]+)\.js(?:\?|$)", re.I)
+    sw_reg_re = re.compile(r"serviceWorker\.register\s*\(\s*[\"'`]([^\"'`]{2,140})[\"'`]")
+    wasm_js_re = re.compile(r"[\"'`]([^\"'`\s]{2,140}\.wasm(?:\?[^\"'`\s]*)?)[\"'`]", re.I)
+
+    for u in urls:
+        u_s = str(u).strip()
+        if not u_s:
+            continue
+        if wasm_url_re.search(u_s):
+            rows.add(f"wasm-module\t{u_s}\turl-surface")
+        elif sw_url_re.search(u_s):
+            rows.add(f"service-worker\t{u_s}\turl-surface")
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for m in set(sw_reg_re.findall(text)):
+            rows.add(f"service-worker-register\t{m}\t{origin}")
+        for m in set(wasm_js_re.findall(text)):
+            rows.add(f"wasm-js-ref\t{m}\t{origin}")
+    return rows
+
+
+def scan_client_ml_models(
+    urls: Iterable[str],
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Detect client-side / Edge AI model artifacts (.onnx, .tflite, .gguf, .safetensors, tfjs, transformers.js)."""
+    rows: set[str] = set()
+    model_url_re = re.compile(r"\.(?:onnx|tflite|gguf|safetensors|mlmodel)(?:\?|$)|/model\.json(?:\?|$)", re.I)
+    model_js_re = re.compile(r"[\"'`]([^\"'`\s]{2,160}\.(?:onnx|tflite|gguf|safetensors))[\"'`]", re.I)
+    edge_ai_lib_re = re.compile(r"(?<![A-Za-z0-9_])(onnxruntime-web|@xenova/transformers|@huggingface/transformers|@tensorflow/tfjs|web-llm|mlc-ai)(?![A-Za-z0-9_])", re.I)
+
+    for u in urls:
+        u_s = str(u).strip()
+        if u_s and model_url_re.search(u_s):
+            rows.add(f"model-artifact-url\t{u_s}\turl-surface")
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for m in set(model_js_re.findall(text)):
+            rows.add(f"model-artifact-js\t{m}\t{origin}")
+        for lib in set(edge_ai_lib_re.findall(text)):
+            rows.add(f"edge-ai-runtime\t{lib.lower()}\t{origin}")
+    return rows
+
+
+def scan_js_crypto_audit(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Statically audit JS bundles for weak client-side crypto (ECB, MD5/SHA1, static AES keys, weak RNG)."""
+    rows: set[str] = set()
+    ecb_re = re.compile(r"\bCryptoJS\.mode\.ECB\b|\bAES-ECB\b", re.I)
+    weak_hash_re = re.compile(r"\bCryptoJS\.(MD5|SHA1)\s*\(")
+    static_aes_re = re.compile(r"\bCryptoJS\.AES\.encrypt\s*\([^,]{1,120},\s*[\"'`]([^\"'`]{6,64})[\"'`]")
+    weak_rng_re = re.compile(r"(?:token|nonce|secret|sessionId|csrf)[A-Za-z0-9_]{0,20}\s*[:=][^;\n]{0,80}Math\.random\s*\(", re.I)
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        if ecb_re.search(text):
+            rows.add(f"CONFIRMED\tweak-cipher-ecb\t{jf.name}\t{origin}")
+        for h in set(weak_hash_re.findall(text)):
+            rows.add(f"INFO\tweak-hash-{h.lower()}\t{jf.name}\t{origin}")
+        if static_aes_re.search(text):
+            rows.add(f"CONFIRMED\thardcoded-aes-key\t{jf.name}\t{origin}")
+        if weak_rng_re.search(text):
+            rows.add(f"LIKELY\tmath-random-security-token\t{jf.name}\t{origin}")
+    return rows
+
+
+def parse_mobile_deeplinks(url: str, body: bytes) -> list[str]:
+    """Parse confirmed iOS apple-app-site-association and Android assetlinks.json into structured rows."""
+    try:
+        obj = json.loads(body.decode("utf-8", errors="ignore"))
+    except Exception:
+        return []
+    path_low = urllib.parse.urlparse(url).path.lower()
+    rows: list[str] = []
+    if path_low.endswith(".well-known/apple-app-site-association") and isinstance(obj, dict):
+        details = (obj.get("applinks") or {}).get("details") or []
+        if isinstance(details, list):
+            for d in details[:15]:
+                if not isinstance(d, dict):
+                    continue
+                app_id = str(d.get("appID") or (d.get("appIDs") or [""])[0] or "")
+                paths = d.get("paths") or []
+                if app_id:
+                    rows.append(f"CONFIRMED\tios-applink\t{app_id}\tpaths={','.join(str(p) for p in paths[:8])};url={url}")
+    elif path_low.endswith(".well-known/assetlinks.json") and isinstance(obj, list):
+        for item in obj[:15]:
+            if not isinstance(item, dict):
+                continue
+            tgt = item.get("target") or {}
+            if isinstance(tgt, dict) and tgt.get("package_name"):
+                pkg = str(tgt["package_name"])
+                fps = tgt.get("sha256_cert_fingerprints") or []
+                fp_short = str(fps[0])[:24] + "..." if fps else "none"
+                rows.append(f"CONFIRMED\tandroid-applink\t{pkg}\tfp={fp_short};url={url}")
+    return rows
+
+
+def scan_web3_surface_from_js(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Extract EVM addresses, Web3 RPC endpoints, and wallet signing methods from JS bundles."""
+    rows: set[str] = set()
+    rpc_re = re.compile(r"https?://[a-z0-9.-]*(?:infura\.io|alchemy\.com|quiknode\.pro|quicknode\.com|ankr\.com|drpc\.org)(?:/[^\s\"'`<>]*)?", re.I)
+    sign_re = re.compile(r"\b(eth_sign|personal_sign|eth_signTypedData(?:_v[34])?|permit2)\b", re.I)
+    evm_re = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
+
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for u in set(rpc_re.findall(text)):
+            rows.add(f"web3-rpc\t{u.rstrip('.,;)]}')}\t{origin}")
+        for sm in set(sign_re.findall(text)):
+            rows.add(f"wallet-sign-method\t{sm}\t{origin}")
+        if rpc_re.search(text) or sign_re.search(text):
+            for addr in sorted(set(evm_re.findall(text)))[:10]:
+                if addr.lower() != "0x" + "0" * 40:
+                    rows.add(f"evm-address\t{addr}\t{origin}")
+    return rows
+
+
+def scan_debug_and_mock_surface(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Detect leaked debug, mock, auth-bypass, or PII-telemetry flags in production JS bundles."""
+    rows: set[str] = set()
+    flag_re = re.compile(
+        r"\b(bypassAuth|skipAuth|disableAuth|mockUser|REACT_APP_MOCK|NEXT_PUBLIC_MOCK)\b"
+        r"|\b(debugMode|sendDefaultPii)\s*[:=]\s*true\b",
+        re.I,
+    )
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for m in flag_re.finditer(text):
+            tag = (m.group(1) or m.group(2) or "").strip()
+            if tag:
+                rows.add(f"LIKELY\t{tag}\t{jf.name}\t{origin}")
+    return rows
+
+
+def scan_hydrated_state_leaks(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Extract hydrated client-side config/state objects (__ENV__, __CONFIG__, __INITIAL_STATE__, __NEXT_DATA__)."""
+    rows: set[str] = set()
+    state_re = re.compile(
+        r"\b(window\.__ENV__|window\.__CONFIG__|window\.__INITIAL_STATE__|__NEXT_DATA__|__NUXT__)\s*=\s*(\{[^;]{10,600}\})",
+        re.S,
+    )
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for m in state_re.finditer(text):
+            name = m.group(1)
+            snippet = re.sub(r"\s+", " ", m.group(2))[:140]
+            rows.add(f"INFO\t{name}\t{jf.name}\t{origin}\t{snippet}")
+    return rows
+
+
+def map_payment_and_webhook_surface(
+    urls: Iterable[str],
+    endpoints: Iterable[str],
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Map billing, checkout, subscription, coupon, refund, and payment webhook surfaces."""
+    rows: set[str] = set()
+    pay_path_re = re.compile(
+        r"(?:^|/)(?:checkout|billing|payment|payments|subscribe|subscription|invoices?|refund|coupon|promo|voucher|wallet|credits?|payout|webhooks?)(?:/|\?|$)",
+        re.I,
+    )
+    gateway_re = re.compile(
+        r"\b(stripe\.com|js\.stripe\.com|adyen\.com|paypal\.com|mercadopago\.com|pagar\.me|braintreegateway|paddle\.com|lemonsqueezy)\b",
+        re.I,
+    )
+    for item in list(urls) + list(endpoints):
+        s = str(item).strip()
+        if not s:
+            continue
+        p = urllib.parse.urlparse(s).path if s.startswith("http") else s
+        if pay_path_re.search(p):
+            rows.add(f"billing-endpoint\t{s}\turl-surface")
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for gw in set(gateway_re.findall(text)):
+            rows.add(f"payment-gateway\t{gw.lower()}\t{origin}")
+    return rows
+
+
+_VENDOR_CDN_HOSTS: tuple[str, ...] = (
+    "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com", "ajax.googleapis.com",
+    "code.jquery.com", "googletagmanager.com", "google-analytics.com", "connect.facebook.net",
+    "static.hotjar.com", "widget.intercom.io", "js.stripe.com", "www.gstatic.com",
+    "challenges.cloudflare.com", "www.recaptcha.net", "cdn.segment.com", "browser.sentry-cdn.com",
+    "cdn.amplitude.com", "cdn.heapanalytics.com", "js.hs-scripts.com", "static.cloudflareinsights.com",
+)
+
+_VENDOR_LIB_RE = re.compile(
+    r"(?:^|/)(?:node_modules|vendor|vendors|third[-_]?party|libs?|polyfills?)/"
+    r"|(?:^|[/_.-])(?:jquery|bootstrap|lodash|underscore|moment|dayjs|popper|polyfill|core-js|"
+    r"babel|gtag|gtm|analytics|fbevents|hotjar|intercom|zendesk|hubspot|clarity|sentry|"
+    r"datadog|recaptcha|hcaptcha|turnstile|fontawesome|slick|swiper|chart\.min|d3\.min|"
+    r"three\.min|react\.production|react-dom|vue\.runtime|angular\.min|vendors~|chunk-vendors)(?:[._/-]|$)",
+    re.I,
+)
+
+RECURSIVE_ASSET_EXTS: tuple[str, ...] = (
+    ".js", ".mjs", ".cjs", ".map", ".json", ".txt", ".md",
+    ".yaml", ".yml", ".xml", ".toml", ".ini", ".conf", ".cfg",
+    ".properties", ".env", ".graphql", ".gql", ".csv", ".log",
+    ".sql", ".dump", ".bak", ".bkp", ".backup", ".old", ".orig",
+    ".save", ".swp", ".dist", ".sample", ".example", ".ai",
+    ".pem", ".key", ".crt", ".db", ".sqlite", ".sqlite3",
+    ".zip", ".tar", ".gz", ".tgz",
+)
+
+
+def is_vendor_or_sdk_asset(url: str) -> bool:
+    """Return True if URL belongs to a third-party CDN, SDK, or common frontend library (e.g. jQuery)."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return True
+    host = normalize_host(parsed.netloc)
+    if any(host == vh or host.endswith("." + vh) for vh in _VENDOR_CDN_HOSTS):
+        return True
+    path_low = (parsed.path or "").lower()
+    return bool(_VENDOR_LIB_RE.search(path_low))
+
+
+def is_target_downloadable_asset(url: str, cfg: "ReconConfig") -> bool:
+    """Allow only target-owned (in-scope), non-vendor JS/JSON/TXT/MD/config assets."""
+    u = str(url).strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    host = normalize_host(u)
+    if not cfg.valid_target_host(host):
+        return False
+    if is_vendor_or_sdk_asset(u):
+        return False
+    path_low = urllib.parse.urlparse(u).path.lower()
+    return any(path_low.endswith(ext) for ext in RECURSIVE_ASSET_EXTS) or ".env" in path_low
+
+
+def extract_recursive_asset_urls(source_url: str, text: str, cfg: "ReconConfig") -> list[str]:
+    """Extract in-scope, non-vendor JS/JSON/TXT/MD/map/config URLs referenced inside a downloaded file."""
+    found: set[str] = set()
+    smap_re = re.compile(r"(?://[#@]|/\*[#@])\s*sourceMappingURL=([^\s*]+)")
+    asset_ref_re = re.compile(
+        r"[\"'`]((?:https?://[^\s\"'`<>]+|(?:/|\./|\.\./)[^\s\"'`<>]+)\.(?:js|mjs|cjs|map|json|txt|md|yaml|yml|xml|toml|ini|conf|cfg|properties|graphql|gql|csv|log|sql|dump|bak|bkp|backup|old|orig|save|swp|dist|sample|example|ai|pem|key|crt|db|sqlite|sqlite3|zip|tar|gz|tgz)(?:\?[^\s\"'`<>]*)?)[\"'`]",
+        re.I,
+    )
+    for ref in smap_re.findall(text[-4096:]):
+        r = ref.strip()
+        if r and not r.lower().startswith("data:"):
+            full = urllib.parse.urljoin(source_url, r)
+            if is_target_downloadable_asset(full, cfg):
+                found.add(full)
+    for ref in asset_ref_re.findall(text):
+        r = ref.strip()
+        if not r or r.startswith("data:"):
+            continue
+        full = urllib.parse.urljoin(source_url, r)
+        if is_target_downloadable_asset(full, cfg):
+            found.add(full)
+    return sorted(found)
+
+
+def compute_priority_targets(dirs: dict[str, Path], top_n: int = 20) -> list[tuple[int, str, str]]:
+    """Score and rank hosts by confirmed high-signal findings for fast triage in REPORT.md."""
+    scores: dict[str, int] = {}
+    reasons: dict[str, set[str]] = {}
+
+    def _add(target_str: str, weight: int, tag: str) -> None:
+        base = extract_base_url(target_str) or normalize_host(target_str)
+        if not base:
+            return
+        scores[base] = scores.get(base, 0) + weight
+        reasons.setdefault(base, set()).add(tag)
+
+    for row in read_lines(dirs["10_secrets"] / "cloud-baas-db-secrets.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 5 and "CONFIRMED" in parts[4]:
+            _add(parts[2], 10, f"secret:{parts[0]}")
+    for row in read_lines(dirs["12_files_dirs"] / "env-extracted-vars.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 4 and parts[0] == "CONFIRMED":
+            _add(parts[3], 10, "env-secret")
+    for row in read_lines(dirs["12_files_dirs"] / "owasp-agentic-ai-live.txt"):
+        m = URL_RE.findall(row)
+        if m:
+            _add(m[0], 8, "ai-agent-live")
+    for row in read_lines(dirs["12_files_dirs"] / "graphql-confirmed.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 3:
+            _add(parts[2], 8 if parts[0] == "CONFIRMED" else 3, "graphql")
+    for row in read_lines(dirs["12_files_dirs"] / "openapi-extracted-endpoints.txt"):
+        m = URL_RE.findall(row)
+        if m:
+            _add(m[0], 5, "openapi")
+    for row in read_lines(dirs["06_http"] / "cors-confirmed.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 3:
+            _add(parts[2], 7 if parts[0] == "CONFIRMED" else 3, "cors")
+    for row in read_lines(dirs["11_endpoints"] / "dangling-cnames.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 2:
+            _add(parts[1], 7, "dangling-cname")
+    for row in read_lines(dirs["12_files_dirs"] / "public-buckets-confirmed.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 3:
+            _add(parts[2], 10, f"public-bucket:{parts[1]}")
+    for row in read_lines(dirs["06_http"] / "exposed-panels-docs.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 3:
+            _add(parts[2], 4, f"panel:{parts[1]}")
+    for row in read_lines(dirs["11_endpoints"] / "shadow-apis.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 2:
+            _add(parts[1], 6, "shadow-api")
+    for row in read_lines(dirs["10_secrets"] / "js-taint-candidates.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 4:
+            _add(parts[3], 5, f"taint:{parts[1]}")
+    for row in read_lines(dirs["11_endpoints"] / "tenant-boundaries.tsv"):
+        parts = row.split("\t")
+        if len(parts) >= 3:
+            _add(parts[2], 4, f"tenant:{parts[1]}")
+
+    # Exposure x Sensitivity multiplier: boost auth/api/admin/billing/ai hosts
+    high_sens_re = re.compile(r"(?:auth|login|sso|admin|billing|pay|checkout|api|graphql|ai|agent|mcp|llm)", re.I)
+    boosted: list[tuple[int, str, str]] = []
+    for host, raw_sc in scores.items():
+        mult = 1.3 if high_sens_re.search(host) else 1.0
+        final_sc = int(round(raw_sc * mult))
+        boosted.append((final_sc, host, ", ".join(sorted(reasons.get(host, set()))[:8])))
+    boosted.sort(key=lambda x: (-x[0], x[1]))
+    return boosted[:top_n]
+
+
+def extract_tls_sans(http_jsonl: Path) -> list[str]:
+    """Passively extract Subject Alternative Names (SANs) from httpx.jsonl TLS records."""
+    if not http_jsonl.exists():
+        return []
+    sans: set[str] = set()
+    for line in read_lines(http_jsonl):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        tls = rec.get("tls")
+        if not isinstance(tls, dict):
+            continue
+        raw_sans = tls.get("subject_an") or []
+        if isinstance(raw_sans, str):
+            raw_sans = [raw_sans]
+        if isinstance(raw_sans, list):
+            for s in raw_sans:
+                h = normalize_host(str(s))
+                if h and "." in h:
+                    sans.add(h)
+        cn = normalize_host(str(tls.get("subject_cn") or ""))
+        if cn and "." in cn:
+            sans.add(cn)
+    return sorted(sans)
+
+
+def detect_exposed_panels_and_docs(http_jsonl: Path) -> set[str]:
+    """Passively detect exposed admin panels, observability UIs, and API docs from httpx.jsonl."""
+    rows: set[str] = set()
+    if not http_jsonl.exists():
+        return rows
+    signatures: tuple[tuple[str, str], ...] = (
+        ("swagger-ui", "swagger ui"),
+        ("redoc", "redoc"),
+        ("graphiql", "graphiql"),
+        ("grafana", "grafana"),
+        ("kibana", "kibana"),
+        ("prometheus", "prometheus time series"),
+        ("adminer", "adminer"),
+        ("phpmyadmin", "phpmyadmin"),
+        ("flower", "celery flower"),
+        ("jenkins", "dashboard [jenkins]"),
+        ("argocd", "argo cd"),
+        ("langfuse", "langfuse"),
+        ("dify", "dify"),
+        ("flowise", "flowise"),
+        ("open-webui", "open webui"),
+    )
+    for line in read_lines(http_jsonl):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        sc = int(rec.get("status_code") or 0)
+        url = str(rec.get("url") or "").strip()
+        if sc not in (200, 401, 403) or not url:
+            continue
+        title = str(rec.get("title") or "").strip()
+        blob = f"{title} {' '.join(str(t) for t in (rec.get('tech') or []))}".lower()
+        for kind, marker in signatures:
+            if marker in blob:
+                conf = "CONFIRMED" if sc == 200 else "INFO"
+                rows.add(f"{conf}\t{kind}\t{url}\tstatus={sc};title={title[:60]}")
+                break
+    return rows
+
+
+def extract_robots_and_sitemap_routes(url: str, body: bytes) -> list[str]:
+    """Extract Disallow/Allow paths from robots.txt and <loc> URLs from sitemap.xml."""
+    text = body.decode("utf-8", errors="ignore")
+    path_low = urllib.parse.urlparse(url).path.lower()
+    base = extract_base_url(url) or ""
+    routes: set[str] = set()
+    if path_low.endswith("robots.txt"):
+        for raw in text.splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if line.lower().startswith(("disallow:", "allow:")):
+                val = line.split(":", 1)[1].strip()
+                if val and val != "/" and len(val) <= 200:
+                    routes.add(f"{base}{val}" if val.startswith("/") and base else val)
+    elif path_low.endswith("sitemap.xml"):
+        for loc in re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", text, re.I):
+            routes.add(loc.strip())
+    return sorted(routes)
+
+
+def verify_public_buckets(
+    cloud_ep_file: Path,
+    extra_headers: Optional[Iterable[str]] = None,
+    max_checks: int = 40,
+) -> set[str]:
+    """Verify if discovered S3/GCS/Azure/R2 storage URLs allow public listing (strict XML/JSON signature)."""
+    rows: set[str] = set()
+    if not cloud_ep_file.exists():
+        return rows
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for line in read_lines(cloud_ep_file):
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        prov, url = parts[0].strip().lower(), parts[2].strip()
+        if prov not in ("aws", "gcp", "azure", "cloudflare") or not url.startswith("http"):
+            continue
+        if not any(m in url.lower() for m in ("s3", "storage.googleapis.com", "blob.core.windows.net", "r2.dev", "r2.cloudflarestorage.com")):
+            continue
+        parsed = urllib.parse.urlparse(url)
+        root = f"{parsed.scheme}://{parsed.netloc}"
+        if "storage.googleapis.com/" in url.lower() or "s3" in parsed.netloc.lower() and not parsed.netloc.lower().startswith("s3."):
+            pass
+        elif parsed.path and parsed.path != "/":
+            seg = parsed.path.strip("/").split("/", 1)[0]
+            if seg:
+                root = f"{root}/{seg}"
+        if "blob.core.windows.net" in root.lower():
+            probe_url = f"{root}?restype=container&comp=list"
+        else:
+            probe_url = root
+        if probe_url not in seen:
+            seen.add(probe_url)
+            candidates.append((prov, probe_url))
+
+    def _check(item: tuple[str, str]) -> Optional[str]:
+        prov, probe_url = item
+        st, _, body = http_fetch_bytes(probe_url, max_bytes=16384, timeout=8, extra_headers=extra_headers)
+        if st != 200 or not body:
+            return None
+        text = body.decode("utf-8", errors="ignore")
+        if "<ListBucketResult" in text or "<EnumerationResults" in text or '"kind": "storage#objects"' in text:
+            return f"CONFIRMED\t{prov}\t{probe_url}\tpublic-bucket-listing"
+        return None
+
+    selected = candidates[:max_checks]
+    if selected:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            for res in pool.map(_check, selected):
+                if res:
+                    rows.add(res)
+    return rows
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def scan_hydrated_state_leaks(
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Extract hydrated client-side config/state objects (__ENV__, __CONFIG__, __INITIAL_STATE__, __NEXT_DATA__)."""
+    rows: set[str] = set()
+    state_re = re.compile(
+        r"\b(window\.__ENV__|window\.__CONFIG__|window\.__INITIAL_STATE__|__NEXT_DATA__|__NUXT__)\s*=\s*(\{[^;]{10,600}\})",
+        re.S,
+    )
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for m in state_re.finditer(text):
+            name = m.group(1)
+            snippet = re.sub(r"\s+", " ", m.group(2))[:140]
+            rows.add(f"INFO\t{name}\t{jf.name}\t{origin}\t{snippet}")
+    return rows
+
+
+def map_payment_and_webhook_surface(
+    urls: Iterable[str],
+    endpoints: Iterable[str],
+    local_js: Iterable[Path],
+    manifest_map: dict[str, str],
+) -> set[str]:
+    """Map billing, checkout, subscription, coupon, refund, and payment webhook surfaces."""
+    rows: set[str] = set()
+    pay_path_re = re.compile(
+        r"(?:^|/)(?:checkout|billing|payment|payments|subscribe|subscription|invoices?|refund|coupon|promo|voucher|wallet|credits?|payout|webhooks?)(?:/|\?|$)",
+        re.I,
+    )
+    gateway_re = re.compile(
+        r"\b(stripe\.com|js\.stripe\.com|adyen\.com|paypal\.com|mercadopago\.com|pagar\.me|braintreegateway|paddle\.com|lemonsqueezy)\b",
+        re.I,
+    )
+    for item in list(urls) + list(endpoints):
+        s = str(item).strip()
+        if not s:
+            continue
+        p = urllib.parse.urlparse(s).path if s.startswith("http") else s
+        if pay_path_re.search(p):
+            rows.add(f"billing-endpoint\t{s}\turl-surface")
+    for jf in local_js:
+        try:
+            text = jf.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        origin = manifest_map.get(jf.name, jf.name)
+        for gw in set(gateway_re.findall(text)):
+            rows.add(f"payment-gateway\t{gw.lower()}\t{origin}")
+    return rows
+
+
+_VENDOR_CDN_HOSTS: tuple[str, ...] = (
+    "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com", "ajax.googleapis.com",
+    "code.jquery.com", "googletagmanager.com", "google-analytics.com", "connect.facebook.net",
+    "static.hotjar.com", "widget.intercom.io", "js.stripe.com", "www.gstatic.com",
+    "challenges.cloudflare.com", "www.recaptcha.net", "cdn.segment.com", "browser.sentry-cdn.com",
+    "cdn.amplitude.com", "cdn.heapanalytics.com", "js.hs-scripts.com", "static.cloudflareinsights.com",
+)
+
+_VENDOR_LIB_RE = re.compile(
+    r"(?:^|/)(?:node_modules|vendor|vendors|third[-_]?party|libs?|polyfills?)/"
+    r"|(?:^|[/_.-])(?:jquery|bootstrap|lodash|underscore|moment|dayjs|popper|polyfill|core-js|"
+    r"babel|gtag|gtm|analytics|fbevents|hotjar|intercom|zendesk|hubspot|clarity|sentry|"
+    r"datadog|recaptcha|hcaptcha|turnstile|fontawesome|slick|swiper|chart\.min|d3\.min|"
+    r"three\.min|react\.production|react-dom|vue\.runtime|angular\.min|vendors~|chunk-vendors)(?:[._/-]|$)",
+    re.I,
+)
+
+RECURSIVE_ASSET_EXTS: tuple[str, ...] = (
+    ".js", ".mjs", ".cjs", ".map", ".json", ".txt", ".md",
+    ".yaml", ".yml", ".xml", ".toml", ".ini", ".conf", ".cfg",
+    ".properties", ".env", ".graphql", ".gql", ".csv", ".log",
+    ".sql", ".dump", ".bak", ".bkp", ".backup", ".old", ".orig",
+    ".save", ".swp", ".dist", ".sample", ".example", ".ai",
+    ".pem", ".key", ".crt", ".db", ".sqlite", ".sqlite3",
+    ".zip", ".tar", ".gz", ".tgz",
+)
+
+
+def is_vendor_or_sdk_asset(url: str) -> bool:
+    """Return True if URL belongs to a third-party CDN, SDK, or common frontend library (e.g. jQuery)."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return True
+    host = normalize_host(parsed.netloc)
+    if any(host == vh or host.endswith("." + vh) for vh in _VENDOR_CDN_HOSTS):
+        return True
+    path_low = (parsed.path or "").lower()
+    return bool(_VENDOR_LIB_RE.search(path_low))
+
+
+def is_target_downloadable_asset(url: str, cfg: "ReconConfig") -> bool:
+    """Allow only target-owned (in-scope), non-vendor JS/JSON/TXT/MD/config assets."""
+    u = str(url).strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    host = normalize_host(u)
+    if not cfg.valid_target_host(host):
+        return False
+    if is_vendor_or_sdk_asset(u):
+        return False
+    path_low = urllib.parse.urlparse(u).path.lower()
+    return any(path_low.endswith(ext) for ext in RECURSIVE_ASSET_EXTS) or ".env" in path_low
+
+
+def extract_recursive_asset_urls(source_url: str, text: str, cfg: "ReconConfig") -> list[str]:
+    """Extract in-scope, non-vendor JS/JSON/TXT/MD/map/config URLs referenced inside a downloaded file."""
+    found: set[str] = set()
+    smap_re = re.compile(r"(?://[#@]|/\*[#@])\s*sourceMappingURL=([^\s*]+)")
+    asset_ref_re = re.compile(
+        r"[\"'`]((?:https?://[^\s\"'`<>]+|(?:/|\./|\.\./)[^\s\"'`<>]+)\.(?:js|mjs|cjs|map|json|txt|md|yaml|yml|xml|toml|ini|conf|cfg|properties|graphql|gql|csv|log|sql|dump|bak|bkp|backup|old|orig|save|swp|dist|sample|example|ai|pem|key|crt|db|sqlite|sqlite3|zip|tar|gz|tgz)(?:\?[^\s\"'`<>]*)?)[\"'`]",
+        re.I,
+    )
+    for ref in smap_re.findall(text[-4096:]):
+        r = ref.strip()
+        if r and not r.lower().startswith("data:"):
+            full = urllib.parse.urljoin(source_url, r)
+            if is_target_downloadable_asset(full, cfg):
+                found.add(full)
+    for ref in asset_ref_re.findall(text):
+        r = ref.strip()
+        if not r or r.startswith("data:"):
+            continue
+        full = urllib.parse.urljoin(source_url, r)
+        if is_target_downloadable_asset(full, cfg):
+            found.add(full)
+    return sorted(found)
+
+
+def classify_agentic_ai_surface(
+    urls: Iterable[str],
+    endpoints: Iterable[str],
+    http_jsonl: Optional[Path] = None,
+) -> tuple[set[str], set[str]]:
+    """Identify AI/Agentic endpoints, MCP/A2A manifests, RAG/vector DBs, and AI stacks (OWASP ASI01-ASI10)."""
+    surface: set[str] = set()
+    findings: set[str] = set()
+
+    a2a_re = re.compile(r"/\.well-known/(?:agent(?:-card)?|ai-plugin)\.json(?:\?|$)", re.I)
+    mcp_re = re.compile(r"(?:^|/)(?:mcp(?:/(?:sse|v\d+|messages))?|sse|model-context-protocol)(?:/|\?|$)", re.I)
+    llm_api_re = re.compile(
+        r"(?:/v1/(?:chat/completions|completions|models|embeddings|responses|assistants|workflows/run)"
+        r"|/api/(?:tags|ps|generate|chat|v1/prediction)"
+        r"|/gradio_api|/queue/join|/langserve|/litellm|/open-webui|/flowise|/dify|/langfuse)(?:/|\?|$)",
+        re.I,
+    )
+    rce_re = re.compile(
+        r"(?:^|/)(?:code[-_]?interpreter|sandbox(?:/exec)?|execute[-_]?code|run[-_]?(?:code|python|shell|bash)|repl|jupyter|kernel)(?:/|\?|$)",
+        re.I,
+    )
+    rag_re = re.compile(
+        r"(?:^|/)(?:qdrant|chromadb|milvus|weaviate|pinecone|rag|vector(?:db|store)?|embeddings|memory|collections)(?:/|\?|$)",
+        re.I,
+    )
+    cascade_re = re.compile(
+        r"(?:^|/)(?:orchestrat(?:or|ion)|multi[-_]?agent|swarm|workflows?|pipelines?|delegat(?:e|ion)|handoff)(?:/|\?|$)",
+        re.I,
+    )
+    hitl_re = re.compile(
+        r"(?:^|/)(?:approvals?|approve|confirm(?:ation)?|consent|hitl|human[-_]?in[-_]?the[-_]?loop|review[-_]?action)(?:/|\?|$)",
+        re.I,
+    )
+    rogue_re = re.compile(
+        r"(?:^|/)(?:autonomous|agent[-_]?(?:cron|scheduler|daemon|loop|worker)|background[-_]?agent)(?:/|\?|$)",
+        re.I,
+    )
+    agent_ui_re = re.compile(r"(?:^|/)(?:(?:ai-)?agents?|copilot|assistant|chat(?:bot)?)(?:/|\?|$)", re.I)
+    ai_stack_markers = (
+        "ollama", "open webui", "open-webui", "dify", "flowise", "langfuse",
+        "langflow", "gradio", "litellm", "vllm", "qdrant", "chromadb",
+        "weaviate", "milvus", "mcp-session-id", "model context protocol",
+    )
+
+    def _inspect_item(item: str, path_str: str) -> None:
+        if a2a_re.search(path_str):
+            surface.add(item)
+            findings.add(f"ASI07\ta2a-manifest\t{item}\tA2A/Agent manifest endpoint")
+        if mcp_re.search(path_str):
+            surface.add(item)
+            findings.add(f"ASI04\tmcp-endpoint\t{item}\tMCP/SSE endpoint")
+        if llm_api_re.search(path_str):
+            surface.add(item)
+            findings.add(f"ASI02\tllm-agent-api\t{item}\tLLM/Agent API endpoint")
+        if rce_re.search(path_str):
+            surface.add(item)
+            findings.add(f"ASI05\tcode-exec-surface\t{item}\tCode execution / sandbox surface")
+        if rag_re.search(path_str):
+            surface.add(item)
+            findings.add(f"ASI06\trag-vector-surface\t{item}\tRAG/Vector/Memory surface")
+        if cascade_re.search(path_str):
+            surface.add(item)
+            findings.add(f"ASI08\torchestration-surface\t{item}\tMulti-agent / workflow orchestration surface")
+        if hitl_re.search(path_str):
+            surface.add(item)
+            findings.add(f"ASI09\thitl-approval-surface\t{item}\tHuman-agent approval/consent surface")
+        if rogue_re.search(path_str):
+            surface.add(item)
+            findings.add(f"ASI10\tautonomous-agent-surface\t{item}\tAutonomous/scheduled agent surface")
+        if agent_ui_re.search(path_str):
+            surface.add(item)
+            findings.add(f"ASI01\tagent-interface\t{item}\tAgent/Copilot/Assistant interface")
+
+    for u in urls:
+        u_s = str(u).strip()
+        if not u_s:
+            continue
+        try:
+            parsed = urllib.parse.urlparse(u_s)
+        except ValueError:
+            continue
+        _inspect_item(u_s, parsed.path or "")
+
+    for ep in endpoints:
+        ep_s = str(ep).strip()
+        if ep_s:
+            _inspect_item(ep_s, ep_s)
+
+    if http_jsonl is not None and http_jsonl.exists():
+        for line in read_lines(http_jsonl):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            url = str(rec.get("url") or "").strip()
+            if not url or int(rec.get("status_code") or 0) <= 0:
+                continue
+            blob = " ".join([
+                str(rec.get("title") or ""),
+                " ".join(str(t) for t in (rec.get("tech") or [])),
+                json.dumps(rec.get("header") or {}, ensure_ascii=False),
+            ]).lower()
+            for marker in ai_stack_markers:
+                if marker in blob:
+                    surface.add(url)
+                    findings.add(f"ASI04\tai-stack-detected\t{url}\tstack={marker}")
+                    break
+
+    return surface, findings
+
+
+def classify_llm_2026_surface(
+    urls: Iterable[str],
+    endpoints: Iterable[str],
+    http_jsonl: Optional[Path] = None,
+) -> tuple[set[str], set[str]]:
+    """Classify discovered surface against OWASP Top 10 for LLM Applications 2026 (LLM01-LLM10)."""
+    surface: set[str] = set()
+    findings: set[str] = set()
+
+    prompt_params = {"prompt", "system", "instruction", "message", "messages", "query", "input", "context"}
+    llm01_re = re.compile(r"(?:^|/)(?:chat|completions|prompt|ask|generate|inference|copilot|assistant|summarize|translate)(?:/|\?|$)", re.I)
+    llm02_re = re.compile(r"(?:^|/)(?:v1/files|v1/batches|transcripts?|conversations?|chat[-_]?history|export[-_]?chat)(?:/|\?|$)", re.I)
+    llm03_re = re.compile(r"(?:^|/)(?:v1/assistants|tools?|functions?|actions?|plugins?|workflows?/run|execute)(?:/|\?|$)", re.I)
+    llm04_re = re.compile(r"(?:^|/)(?:mcp(?:/sse)?|\.well-known/ai-plugin\.json|v1/models|api/tags|langserve|litellm|flowise|dify|open-webui|gradio_api)(?:/|\?|$)", re.I)
+    llm05_re = re.compile(r"(?:^|/)(?:fine[-_]?tun(?:e|ing)|train(?:ing)?|datasets?|ingest(?:ion)?|knowledge[-_]?base|documents?/upload|feedback)(?:/|\?|$)", re.I)
+    llm06_re = re.compile(r"(?:^|/)(?:v1/(?:chat/completions|completions|embeddings|images|audio)|api/(?:generate|ps)|stream|batch)(?:/|\?|$)", re.I)
+    llm07_re = re.compile(r"(?:^|/)(?:rag|grounding|citations?|qa|fact[-_]?check|ai[-_]?(?:search|advice|summary))(?:/|\?|$)", re.I)
+    llm08_re = re.compile(r"(?:^|/)(?:system[-_]?prompt|prompts?|prompt[-_]?templates?|tool[-_]?schemas?|memory|context|\.well-known/agent(?:-card)?\.json)(?:/|\?|$)", re.I)
+    llm09_re = re.compile(r"(?:^|/)(?:qdrant|chromadb|milvus|weaviate|pinecone|collections|v1/schema|embeddings|vector(?:db|store)?|similarity|retrieve)(?:/|\?|$)", re.I)
+    llm10_re = re.compile(r"(?:^|/)(?:ai[-_]?(?:render|preview|html|sql|code)|markdown[-_]?render|mermaid|text2sql|nl2sql)(?:/|\?|$)", re.I)
+
+    ai_stack_markers = (
+        "ollama", "open webui", "open-webui", "dify", "flowise", "langfuse",
+        "langflow", "gradio", "litellm", "vllm", "qdrant", "chromadb",
+        "weaviate", "milvus", "mcp-session-id", "model context protocol",
+    )
+
+    def _inspect_item(item: str, path_str: str, query_str: str = "") -> None:
+        if llm01_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM01\tprompt-entry-surface\t{item}\tPrompt/Chat input surface")
+        elif query_str:
+            q_keys = {k.strip().lower() for k, _ in urllib.parse.parse_qsl(query_str, keep_blank_values=True) if k.strip()}
+            if q_keys & prompt_params:
+                surface.add(item)
+                findings.add(f"LLM01\tprompt-query-param\t{item}\tPrompt-like query parameter")
+        if llm02_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM02\tsensitive-llm-data\t{item}\tLLM files/transcripts/history surface")
+        if llm03_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM03\texcessive-agency-surface\t{item}\tTools/Functions/Actions/Workflows surface")
+        if llm04_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM04\tllm-supply-chain\t{item}\tModel/Plugin/MCP supply chain surface")
+        if llm05_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM05\tpoisoning-ingest-surface\t{item}\tFine-tuning/Ingestion/Dataset surface")
+        if llm06_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM06\tconsumption-surface\t{item}\tInference/Embedding/Batch consumption surface")
+        if llm07_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM07\tmisinformation-surface\t{item}\tRAG/QA/Grounding surface")
+        if llm08_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM08\thidden-context-surface\t{item}\tPrompt/Template/Schema/Memory surface")
+        if llm09_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM09\tvector-embedding-surface\t{item}\tVector DB / Embedding surface")
+        if llm10_re.search(path_str):
+            surface.add(item)
+            findings.add(f"LLM10\toutput-handling-surface\t{item}\tAI output render/SQL/code surface")
+
+    for u in urls:
+        u_s = str(u).strip()
+        if not u_s:
+            continue
+        try:
+            parsed = urllib.parse.urlparse(u_s)
+        except ValueError:
+            continue
+        _inspect_item(u_s, parsed.path or "", parsed.query or "")
+
+    for ep in endpoints:
+        ep_s = str(ep).strip()
+        if ep_s:
+            _inspect_item(ep_s, ep_s)
+
+    if http_jsonl is not None and http_jsonl.exists():
+        for line in read_lines(http_jsonl):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            url = str(rec.get("url") or "").strip()
+            if not url or int(rec.get("status_code") or 0) <= 0:
+                continue
+            blob = " ".join([
+                str(rec.get("title") or ""),
+                " ".join(str(t) for t in (rec.get("tech") or [])),
+                json.dumps(rec.get("header") or {}, ensure_ascii=False),
+            ]).lower()
+            for marker in ai_stack_markers:
+                if marker in blob:
+                    surface.add(url)
+                    findings.add(f"LLM04\tai-stack-detected\t{url}\tstack={marker}")
+                    break
+
+    return surface, findings
+
+
+def _extract_html_title_and_words(body: bytes) -> tuple[str, int]:
+    text = body.decode("utf-8", errors="ignore")
+    m = re.search(r"<title[^>]*>(.*?)</title>", text[:8192], re.I | re.S)
+    title = re.sub(r"\s+", " ", m.group(1)).strip().lower()[:120] if m else ""
+    words = len(re.findall(r"\S+", text[:16384]))
+    return title, words
+
+
+def _extract_token_set(body: bytes) -> frozenset[str]:
+    """Extract normalized alphanumeric tokens (len >= 3) for fast Jaccard soft-404 comparison."""
+    text = body[:16384].decode("utf-8", errors="ignore").lower()
+    tokens = re.findall(r"[a-z0-9_]{3,32}", text)
+    return frozenset(tokens[:500])
+
+
+def _jaccard_similarity(a: frozenset[str], b: frozenset[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union_len = len(a | b)
+    return (len(a & b) / union_len) if union_len else 0.0
+
+
 def validate_sensitive_response(
     url: str,
     status_code: int,
     content_type: str,
     body: bytes,
-    baseline: Optional[tuple[int, int, str]] = None,
+    baseline: Optional[tuple] = None,
 ) -> tuple[bool, str]:
-    """Reject soft-404 / HTML catch-all responses and verify structural signatures of sensitive artifacts."""
+    """Reject soft-404 / dynamic SPA catch-all responses (SHA256, length, title, words, Jaccard) and verify signatures."""
     body_len = len(body)
     if status_code == 403:
         if baseline and baseline[0] == 403 and abs(body_len - baseline[1]) <= max(32, int(baseline[1] * 0.05)):
@@ -794,6 +2996,16 @@ def validate_sensitive_response(
             baseline[1] >= 128 and body_len >= 128 and abs(body_len - baseline[1]) <= max(32, int(baseline[1] * 0.05))
         ):
             return False, "soft-404"
+        if len(baseline) >= 5:
+            b_title, b_words = baseline[3], baseline[4]
+            title, words = _extract_html_title_and_words(body)
+            if b_title and title and title == b_title:
+                return False, "soft-404-title"
+            if b_words >= 30 and words >= 30 and abs(words - b_words) <= max(5, int(b_words * 0.05)):
+                return False, "soft-404-words"
+        if len(baseline) >= 6 and isinstance(baseline[5], frozenset) and len(baseline[5]) >= 15:
+            if _jaccard_similarity(_extract_token_set(body), baseline[5]) >= 0.85:
+                return False, "soft-404-jaccard"
 
     text = body.decode("utf-8", errors="ignore")
     head = text.lstrip()[:512].lower()
@@ -828,6 +3040,119 @@ def validate_sensitive_response(
     if path_low.endswith("robots.txt"):
         low = text.lower()
         ok = any(m in low for m in ("user-agent:", "disallow:", "allow:", "sitemap:"))
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith((".well-known/agent.json", ".well-known/agent-card.json")):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and "name" in obj and any(
+                k in obj for k in ("url", "skills", "capabilities", "version", "provider", "authentication")
+            )
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(".well-known/ai-plugin.json"):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and any(
+                k in obj for k in ("schema_version", "name_for_model", "name_for_human", "api")
+            )
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(("v1/models", "v1/assistants", "v1/files")):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and (isinstance(obj.get("data"), list) or obj.get("object") == "list")
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(("api/tags", "api/ps")):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and isinstance(obj.get("models"), list)
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low in ("collections", "api/v1/collections") or path_low.endswith(("/collections", "/api/v1/collections")):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, list) or (
+                isinstance(obj, dict) and any(k in obj for k in ("result", "collections", "status"))
+            )
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low == "v1/schema" or path_low.endswith("/v1/schema"):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and isinstance(obj.get("classes"), list)
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low in ("mcp", "mcp/sse") or path_low.endswith(("/mcp", "/mcp/sse")):
+        ct_low = content_type.lower()
+        low = text.lower()
+        ok = ("application/json" in ct_low or "text/event-stream" in ct_low) and any(
+            m in low for m in ("jsonrpc", "protocolversion", "event: endpoint", "mcp", "serverinfo")
+        )
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(("actuator/health", "actuator/env", "actuator/mappings")):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and any(k in obj for k in ("status", "activeProfiles", "propertySources", "contexts"))
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low == "metrics" or path_low.endswith("/metrics"):
+        ok = "# HELP " in text or "# TYPE " in text
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low == "healthz" or path_low.endswith("/healthz"):
+        low = text.strip().lower()
+        ok = low in ("ok", "healthy", "alive") or ("\"status\"" in low and len(low) < 2048)
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith("debug/vars"):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and ("cmdline" in obj or "memstats" in obj)
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low in ("graphql", "api/graphql", "v1/graphql") or path_low.endswith(("/graphql", "/api/graphql", "/v1/graphql")):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and ("data" in obj or "errors" in obj)
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(".well-known/openid-configuration"):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and "issuer" in obj and any(
+                k in obj for k in ("authorization_endpoint", "token_endpoint", "jwks_uri")
+            )
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(".well-known/jwks.json"):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and isinstance(obj.get("keys"), list)
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(".well-known/apple-app-site-association"):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and any(k in obj for k in ("applinks", "webcredentials", "activitycontinuation"))
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(".well-known/assetlinks.json"):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, list) and any(isinstance(x, dict) and "target" in x for x in obj)
+        except Exception:
+            ok = False
         return (True, "confirmed") if ok else (False, "invalid-signature")
     return (True, "confirmed") if text.strip() else (False, "empty")
 
@@ -3443,7 +5768,8 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
     save_unique(live_js, live_js_file, cfg.dirs["diffs"] / "new-js.txt")
     logger.log(f"[09_js] URLs JS ativas: {len(live_js)} (baixando ate {cfg.max_js_files})")
 
-    # Download paralelo controlado com SSL permissivo, filtro anti-HTML e recuperacao de sourceMappingURL
+    # Download recursivo (BFS ate 3 niveis) somente no escopo do alvo e sem bibliotecas/SDKs (jQuery, etc.)
+    # Inclui JS, source maps (.map), JSON, TXT, MD, YAML, XML, TOML, GraphQL e configs descobertos
     js_files_dir.mkdir(parents=True, exist_ok=True)
     manifest_file = js_files_dir / "manifest.tsv"
     existing_manifest: dict[str, str] = {}
@@ -3453,17 +5779,36 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
             if len(parts) == 2:
                 existing_manifest[parts[0]] = parts[1]
 
-    smap_re = re.compile(r"(?://[#@]|/\*[#@])\s*sourceMappingURL=([^\s*]+)")
+    all_discovered_urls = read_lines(cfg.dirs["08_urls"] / "all-urls-unique.txt") or read_lines(cfg.dirs["08_urls"] / "all-urls.txt")
+    seed_urls: list[str] = []
+    seen_urls: set[str] = set(existing_manifest.values())
+    for u in live_js + all_discovered_urls:
+        if u not in seen_urls and is_target_downloadable_asset(u, cfg):
+            seen_urls.add(u)
+            seed_urls.append(u)
+
+    def _pick_ext(url: str) -> str:
+        p_low = urllib.parse.urlparse(url).path.lower()
+        if p_low.endswith(".js.map"):
+            return ".js.map"
+        for ext in RECURSIVE_ASSET_EXTS:
+            if p_low.endswith(ext):
+                return ext
+        return ".txt" if ".env" in p_low else ".js"
 
     def _fetch_one(url: str) -> Optional[tuple[str, str, list[str]]]:
         if STOP_EVENT.is_set():
             return None
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
-        ext = ".js.map" if re.search(r"\.map(?:\?|$)", url, re.I) else ".js"
+        ext = _pick_ext(url)
         fname = f"{digest}{ext}"
         dest = js_files_dir / fname
         if dest.exists() and dest.stat().st_size > 0:
-            return fname, url, []
+            try:
+                cached_text = dest.read_bytes()[:2_097_152].decode("utf-8", errors="ignore")
+                return fname, url, extract_recursive_asset_urls(url, cached_text, cfg)
+            except OSError:
+                return fname, url, []
         status, ct, data = http_fetch_bytes(url, max_bytes=cfg.max_js_bytes + 1, timeout=15, extra_headers=cfg.headers)
         if status != 200 or not data or len(data) > cfg.max_js_bytes:
             return None
@@ -3471,48 +5816,47 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
         if "text/html" in ct.lower() or prefix.startswith((b"<!doctype html", b"<html")):
             return None
         dest.write_bytes(data)
-        discovered_maps: list[str] = []
-        if ext == ".js":
-            tail = data[-4096:].decode("utf-8", errors="ignore")
-            for ref in smap_re.findall(tail):
-                ref = ref.strip()
-                if not ref or ref.lower().startswith("data:"):
-                    continue
-                map_url = urllib.parse.urljoin(url, ref)
-                if map_url.startswith(("http://", "https://")) and not cfg.is_excluded(map_url):
-                    discovered_maps.append(map_url)
-        return fname, url, discovered_maps
+        text_body = data[:2_097_152].decode("utf-8", errors="ignore")
+        child_urls = extract_recursive_asset_urls(url, text_body, cfg)
+        return fname, url, child_urls
 
-    to_fetch = live_js[: cfg.max_js_files]
-    fetched_ok = 0
-    discovered_map_urls: set[str] = set()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, max(2, cfg.jobs * 2))) as pool:
-        for idx, res in enumerate(pool.map(_fetch_one, to_fetch), start=1):
-            if res:
-                existing_manifest[res[0]] = res[1]
-                discovered_map_urls.update(res[2])
-                fetched_ok += 1
-            if idx % 25 == 0 or idx == len(to_fetch):
-                logger.log(f"[PROGRESS] [09_js/download] {idx}/{len(to_fetch)} verificados ({fetched_ok} salvos)")
-
-    remaining_budget = max(0, cfg.max_js_files - len(existing_manifest))
-    new_maps = sorted(u for u in discovered_map_urls if u not in existing_manifest.values())[:remaining_budget]
-    if new_maps and not STOP_EVENT.is_set():
-        maps_ok = 0
+    frontier = seed_urls[: cfg.max_js_files]
+    max_depth = 3
+    for depth in range(max_depth):
+        if not frontier or STOP_EVENT.is_set():
+            break
+        budget = max(0, cfg.max_js_files - len(existing_manifest))
+        if budget <= 0:
+            break
+        batch = frontier[:budget]
+        fetched_ok = 0
+        next_frontier: list[str] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, max(2, cfg.jobs * 2))) as pool:
-            for res in pool.map(_fetch_one, new_maps):
+            for idx, res in enumerate(pool.map(_fetch_one, batch), start=1):
                 if res:
                     existing_manifest[res[0]] = res[1]
-                    maps_ok += 1
-        if maps_ok > 0:
-            logger.log(f"[09_js] Source maps (.js.map) recuperados via sourceMappingURL: {maps_ok}")
+                    fetched_ok += 1
+                    for child in res[2]:
+                        if child not in seen_urls:
+                            seen_urls.add(child)
+                            next_frontier.append(child)
+                if idx % 25 == 0 or idx == len(batch):
+                    logger.log(f"[PROGRESS] [09_js/recursive-d{depth}] {idx}/{len(batch)} verificados ({fetched_ok} salvos)")
+        logger.log(
+            f"[09_js/recursive] Nivel {depth}: {len(batch)} verificados -> {fetched_ok} salvos | "
+            f"{len(next_frontier)} novos arquivos do alvo descobertos"
+        )
+        frontier = next_frontier
 
     write_text(
         manifest_file,
         "".join(f"{k}\t{v}\n" for k, v in sorted(existing_manifest.items())),
     )
-    local_js = sorted(p for p in js_files_dir.iterdir() if p.is_file() and p.suffix in (".js", ".map"))
-    logger.log(f"[09_js] Arquivos JS baixados localmente: {len(local_js)}")
+    local_js = sorted(
+        p for p in js_files_dir.iterdir()
+        if p.is_file() and (p.suffix.lower() in RECURSIVE_ASSET_EXTS or p.name.endswith(".js.map"))
+    )
+    logger.log(f"[09_js] Arquivos do alvo baixados localmente (JS/JSON/TXT/MD/configs): {len(local_js)}")
 
     # jsluice urls (BishopFox AST): extrai rotas/endpoints com menos falsos positivos
     if local_js and command_exists("jsluice"):
@@ -3701,10 +6045,16 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
     def task_mantra() -> None:
         if not (command_exists("mantra") and js_urls_file.exists() and count_lines(js_urls_file) > 0):
             return
+        mantra_targets = [u for u in read_lines(js_urls_file) if not is_vendor_or_sdk_asset(u)]
+        if not mantra_targets:
+            return
+        mantra_in = out_dir / "mantra-targets.txt"
+        write_fresh_unique(mantra_targets[:200], mantra_in)
+        mantra_timeout = 480 if cfg.profile == "deep" else (120 if cfg.profile == "fast" else 180)
         run_cmd(
             cfg, ckpt, logger, stage, "mantra",
             ["mantra"],
-            output_file=mantra_out, stdin_file=js_urls_file, timeout=1800, accept_nonzero=True,
+            output_file=mantra_out, stdin_file=mantra_in, timeout=mantra_timeout, accept_nonzero=True,
         )
         if mantra_out.exists():
             cleaned = [l for l in read_lines(mantra_out) if not l.startswith("[INF]")]
@@ -3857,6 +6207,62 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
             detail = _clean_cell(json.dumps(rec.get("data"), ensure_ascii=False) if rec.get("data") is not None else "")
             consolidated.add(f"jsluice\t{rule}\t{origin}\t{fname}\t{detail}")
 
+    ai_hits = scan_js_for_ai_secrets(local_js, manifest_map)
+    ai_agentic_rows: set[str] = set()
+    ai_llm_rows: set[str] = set()
+    if ai_hits:
+        for asi_cat, rule, origin, fname, masked in ai_hits:
+            consolidated.add(f"ai-secrets\t{rule}\t{origin}\t{fname}\t{masked}")
+            ai_agentic_rows.add(f"{asi_cat}\tai-provider-key\t{origin}\t{rule} ({fname})")
+            ai_llm_rows.add(f"LLM02\tai-provider-key\t{origin}\t{rule} ({fname})")
+    js_asi_rows, js_llm_rows = scan_js_for_llm_agentic_indicators(local_js, manifest_map)
+    ai_agentic_rows.update(js_asi_rows)
+    ai_llm_rows.update(js_llm_rows)
+    if ai_agentic_rows:
+        save_unique(ai_agentic_rows, out_dir / "owasp-agentic-ai-findings.tsv")
+    if ai_llm_rows:
+        save_unique(ai_llm_rows, out_dir / "owasp-llm-ai-findings.tsv")
+
+    cloud_sec_hits, cloud_ep_rows = scan_js_for_cloud_baas_db(local_js, manifest_map)
+    if cloud_sec_hits:
+        cloud_sec_rows: set[str] = set()
+        for prov, rule, origin, fname, masked in cloud_sec_hits:
+            consolidated.add(f"cloud-baas-db\t{rule}\t{origin}\t{fname}\t{masked}")
+            cloud_sec_rows.add(f"{prov}\t{rule}\t{origin}\t{fname}\t{masked}")
+        save_unique(cloud_sec_rows, out_dir / "cloud-baas-db-secrets.tsv")
+    if cloud_ep_rows:
+        save_unique(cloud_ep_rows, out_dir / "cloud-baas-db-endpoints.tsv")
+    rbac_rows = extract_rbac_surface_from_js(local_js, manifest_map)
+    if rbac_rows:
+        save_unique(rbac_rows, out_dir / "rbac-surface.tsv")
+    infra_leaks = scan_internal_infra_leaks(local_js, manifest_map, cfg.dirs["06_http"] / "httpx.jsonl")
+    if infra_leaks:
+        save_unique(infra_leaks, out_dir / "internal-infra-leaks.tsv")
+    taint_rows = scan_js_taint_candidates(local_js, manifest_map)
+    if taint_rows:
+        save_unique(taint_rows, out_dir / "js-taint-candidates.tsv")
+    rt_rows = scan_realtime_protocols_from_js(local_js, manifest_map)
+    if rt_rows:
+        save_unique(rt_rows, out_dir / "realtime-protocols-surface.tsv")
+    tb_rows = scan_trust_boundaries_from_js(local_js, manifest_map)
+    if tb_rows:
+        save_unique(tb_rows, out_dir / "trust-boundaries-surface.tsv")
+    js_contracts = reconstruct_api_contracts_from_js(local_js, manifest_map)
+    if js_contracts:
+        write_text(out_dir / "api-contracts-from-js.json", json.dumps(js_contracts, indent=2, ensure_ascii=False) + "\n")
+    crypto_rows = scan_js_crypto_audit(local_js, manifest_map)
+    if crypto_rows:
+        save_unique(crypto_rows, out_dir / "js-crypto-audit.tsv")
+    web3_rows = scan_web3_surface_from_js(local_js, manifest_map)
+    if web3_rows:
+        save_unique(web3_rows, out_dir / "web3-surface.tsv")
+    debug_rows = scan_debug_and_mock_surface(local_js, manifest_map)
+    if debug_rows:
+        save_unique(debug_rows, out_dir / "debug-and-mock-surface.tsv")
+    hydrated_rows = scan_hydrated_state_leaks(local_js, manifest_map)
+    if hydrated_rows:
+        save_unique(hydrated_rows, out_dir / "hydrated-state-leaks.tsv")
+
     consolidated_path = out_dir / "secrets-consolidated.tsv"
     write_fresh_unique(consolidated, consolidated_path)
 
@@ -3899,6 +6305,7 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         ("SecretFinder", count_lines(sf_out), sf_out.name),
         ("Mantra", count_lines(mantra_out), mantra_out.name),
         ("jsluice secrets", count_lines(jsl_sec_out), jsl_sec_out.name),
+        ("AI/LLM Secrets (regex)", len(ai_hits), consolidated_path.name),
     ]
     md = [
         f"# Secrets Audit Summary — `{cfg.target}`",
@@ -3981,6 +6388,88 @@ def stage_11_endpoints(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger
         f"A07-Auth: {len(owasp_cands['a07_auth'])} | A10-SSRF: {len(owasp_cands['a10_ssrf'])}"
     )
 
+    ai_surface, ai_findings = classify_agentic_ai_surface(urls, endpoints, cfg.dirs["06_http"] / "httpx.jsonl")
+    write_fresh_unique(ai_surface, out_dir / "owasp-agentic-ai-surface.txt")
+    if ai_findings:
+        save_unique(ai_findings, out_dir / "owasp-agentic-ai-findings.tsv")
+    llm_surface, llm_findings = classify_llm_2026_surface(urls, endpoints, cfg.dirs["06_http"] / "httpx.jsonl")
+    write_fresh_unique(llm_surface, out_dir / "owasp-llm-ai-surface.txt")
+    if llm_findings:
+        save_unique(llm_findings, out_dir / "owasp-llm-ai-findings.tsv")
+    cloud_surface_rows = classify_cloud_baas_db_surface(urls, endpoints)
+    if cloud_surface_rows:
+        save_unique(cloud_surface_rows, out_dir / "cloud-baas-db-endpoints.tsv")
+    dedup_urls = deduplicate_urls_semantically(urls)
+    write_fresh_unique(dedup_urls, out_dir / "urls-dedup-semantic.txt")
+    smap_sources = analyze_local_sourcemaps(cfg.dirs["09_js_files"])
+    if smap_sources:
+        write_fresh_unique(smap_sources, out_dir / "sourcemap-sources.txt")
+    fw_routes = extract_framework_routes_from_js(cfg.dirs["09_js_files"])
+    if fw_routes:
+        write_fresh_unique(fw_routes, out_dir / "framework-routes.txt")
+    dangling_cnames = detect_dangling_cnames(cfg.dirs["02_dns"] / "dnsx.jsonl")
+    if dangling_cnames:
+        save_unique(dangling_cnames, out_dir / "dangling-cnames.tsv")
+    cors_confirmed = verify_cors_reflection(cfg.dirs["06_http"] / "httpx.jsonl", extra_headers=cfg.headers)
+    if cors_confirmed:
+        save_unique(cors_confirmed, cfg.dirs["06_http"] / "cors-confirmed.tsv")
+    tls_sans = extract_tls_sans(cfg.dirs["06_http"] / "httpx.jsonl")
+    if tls_sans:
+        write_fresh_unique(tls_sans, out_dir / "tls-san-hosts.txt")
+    panels_docs = detect_exposed_panels_and_docs(cfg.dirs["06_http"] / "httpx.jsonl")
+    if panels_docs:
+        save_unique(panels_docs, cfg.dirs["06_http"] / "exposed-panels-docs.tsv")
+    public_buckets = verify_public_buckets(out_dir / "cloud-baas-db-endpoints.tsv", extra_headers=cfg.headers)
+    if public_buckets:
+        save_unique(public_buckets, cfg.dirs["12_files_dirs"] / "public-buckets-confirmed.tsv")
+    csp_domains, csp_weaknesses = mine_csp_intelligence(cfg.dirs["06_http"] / "httpx.jsonl")
+    if csp_domains:
+        save_unique(csp_domains, out_dir / "csp-discovered-domains.tsv")
+    if csp_weaknesses:
+        save_unique(csp_weaknesses, cfg.dirs["06_http"] / "csp-weaknesses.tsv")
+    env_drift = detect_environment_drift(cfg.dirs["06_http"] / "httpx.jsonl")
+    if env_drift:
+        save_unique(env_drift, out_dir / "env-drift.tsv")
+    tp_scripts = inventory_third_party_scripts(
+        read_lines(cfg.dirs["09_js"] / "js-urls.txt"),
+        out_dir / "csp-discovered-domains.tsv",
+        cfg.target,
+    )
+    if tp_scripts:
+        save_unique(tp_scripts, out_dir / "third-party-scripts.tsv")
+    proxy_topo = map_proxy_gateway_topology(cfg.dirs["06_http"] / "httpx.jsonl")
+    if proxy_topo:
+        save_unique(proxy_topo, cfg.dirs["06_http"] / "proxy-topology.tsv")
+    js_files_dir = cfg.dirs["09_js_files"]
+    local_js_list = sorted(js_files_dir.glob("*.js")) if js_files_dir.is_dir() else []
+    tenant_rows = map_tenant_boundaries(urls, endpoints, local_js_list, {})
+    if tenant_rows:
+        save_unique(tenant_rows, out_dir / "tenant-boundaries.tsv")
+    dns_posture = audit_dns_posture_and_saas(cfg.dirs["02_dns"] / "dnsx.jsonl")
+    if dns_posture:
+        save_unique(dns_posture, cfg.dirs["02_dns"] / "dns-posture-and-saas.tsv")
+    tls_crypto = audit_tls_crypto_posture(cfg.dirs["06_http"] / "httpx.jsonl")
+    if tls_crypto:
+        save_unique(tls_crypto, cfg.dirs["06_http"] / "tls-crypto-posture.tsv")
+    wasm_sw = scan_wasm_and_service_workers(urls, local_js_list, {})
+    if wasm_sw:
+        save_unique(wasm_sw, out_dir / "wasm-and-sw-surface.tsv")
+    client_ml = scan_client_ml_models(urls, local_js_list, {})
+    if client_ml:
+        save_unique(client_ml, out_dir / "client-ml-models.tsv")
+    pay_rows = map_payment_and_webhook_surface(urls, endpoints, local_js_list, {})
+    if pay_rows:
+        save_unique(pay_rows, out_dir / "payment-and-webhook-surface.tsv")
+    logger.log(
+        f"[11_endpoints] Superficie Agentic/AI (OWASP ASI 2026): {len(ai_surface)} ativos | {len(ai_findings)} indicadores | "
+        f"OWASP LLM 2026: {len(llm_surface)} ativos | {len(llm_findings)} indicadores | "
+        f"Cloud/BaaS/DB: {len(cloud_surface_rows)} endpoints | URLs dedup: {len(dedup_urls)} | "
+        f"SourceMaps: {len(smap_sources)} | Framework routes: {len(fw_routes)} | "
+        f"Dangling CNAMEs: {len(dangling_cnames)} | CORS confirmados: {len(cors_confirmed)} | "
+        f"TLS SANs: {len(tls_sans)} | Panels/Docs: {len(panels_docs)} | Buckets publicos: {len(public_buckets)} | "
+        f"CSP domains: {len(csp_domains)} | Env drift: {len(env_drift)}"
+    )
+
     if cfg.profile != "fast" and command_exists("arjun"):
         targets = read_lines(api_bases_file) or read_lines(cfg.dirs["06_http"] / "live-urls.txt")
         if targets:
@@ -4030,7 +6519,8 @@ def stage_12_files_dirs(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
         ".env.backup", ".env.bak", ".env.example",
         "swagger.json", "openapi.json", "robots.txt", "sitemap.xml",
     )
-    probe_urls = [f"{base}/{p}" for base in bases for p in sensitive_paths]
+    all_probe_paths = sensitive_paths + AGENTIC_SENSITIVE_PATHS + DIAGNOSTIC_SENSITIVE_PATHS
+    probe_urls = [f"{base}/{p}" for base in bases for p in all_probe_paths]
     probe_in = out_dir / "sensitive-candidates.txt"
     write_fresh_unique(probe_urls, probe_in)
     httpx_bin = find_pd_httpx()
@@ -4063,13 +6553,21 @@ def stage_12_files_dirs(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
 
         if cand_hits and not STOP_EVENT.is_set():
             hit_bases = sorted({b for u, _, _ in cand_hits if (b := extract_base_url(u))})
-            baselines: dict[str, tuple[int, int, str]] = {}
+            baselines: dict[str, tuple[int, int, str, str, int, frozenset[str]]] = {}
+            openapi_endpoints: set[str] = set()
+            env_vars_rows: set[str] = set()
+            graphql_rows: set[str] = set()
+            robots_sitemap_routes: set[str] = set()
+            oidc_jwks_rows: set[str] = set()
+            openapi_lint_rows: set[str] = set()
+            mobile_deeplink_rows: set[str] = set()
 
-            def _probe_baseline(base_url: str) -> tuple[str, Optional[tuple[int, int, str]]]:
+            def _probe_baseline(base_url: str) -> tuple[str, Optional[tuple[int, int, str, str, int, frozenset[str]]]]:
                 probe_u = f"{base_url}/__rb_nonexistent_{secrets.token_hex(6)}__"
                 bst, _, bbody = http_fetch_bytes(probe_u, max_bytes=16384, timeout=8, extra_headers=cfg.headers)
                 if bst > 0:
-                    return base_url, (bst, len(bbody), hashlib.sha256(bbody).hexdigest())
+                    b_title, b_words = _extract_html_title_and_words(bbody)
+                    return base_url, (bst, len(bbody), hashlib.sha256(bbody).hexdigest(), b_title, b_words, _extract_token_set(bbody))
                 return base_url, None
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(2, cfg.jobs * 2))) as pool:
@@ -4077,26 +6575,107 @@ def stage_12_files_dirs(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
                     if b_info:
                         baselines[b_url] = b_info
 
-            def _verify_hit(item: tuple[str, int, int]) -> tuple[bool, str]:
+            def _verify_hit(item: tuple[str, int, int]) -> tuple[bool, str, list[str], list[str], Optional[str], list[str], list[str], list[str], list[str]]:
                 u, sc, cl = item
-                st, ct, body = http_fetch_bytes(u, max_bytes=16384, timeout=8, extra_headers=cfg.headers)
+                st, ct, body = http_fetch_bytes(u, max_bytes=131072 if u.lower().endswith(("swagger.json", "openapi.json", "sitemap.xml")) else 16384, timeout=8, extra_headers=cfg.headers)
                 if st == 0:
-                    return False, ""
+                    return False, "", [], [], None, [], [], [], []
                 b_url = extract_base_url(u) or ""
                 ok, reason = validate_sensitive_response(u, st, ct, body, baselines.get(b_url))
-                if not ok:
-                    return False, ""
+                u_low = u.lower()
+                gql_hit = probe_graphql_introspection(u, timeout=8, extra_headers=cfg.headers) if u_low.endswith(("/graphql", "/api/graphql", "/v1/graphql")) else None
+                if not ok and not gql_hit:
+                    return False, "", [], [], None, [], [], [], []
+                is_oa = st == 200 and u_low.endswith(("swagger.json", "openapi.json"))
+                oa_eps = extract_openapi_endpoints(b_url, body) if is_oa else []
+                oa_lint = lint_openapi_security(b_url, body) if is_oa else []
+                ev_rows = parse_confirmed_env_vars(u, body) if (st == 200 and ".env" in u_low) else []
+                rs_routes = extract_robots_and_sitemap_routes(u, body) if (st == 200 and u_low.endswith(("robots.txt", "sitemap.xml"))) else []
+                oj_rows = parse_oidc_jwks_metadata(u, body) if (st == 200 and u_low.endswith((".well-known/openid-configuration", ".well-known/jwks.json"))) else []
+                md_rows = parse_mobile_deeplinks(u, body) if (st == 200 and u_low.endswith((".well-known/apple-app-site-association", ".well-known/assetlinks.json"))) else []
                 tag = "200 CONFIRMED" if st == 200 else str(st)
-                return True, f"[{tag}] ({len(body) or cl}B) {u}"
+                return True, f"[{tag}] ({len(body) or cl}B) {u}", oa_eps, ev_rows, gql_hit, rs_routes, oj_rows, oa_lint, md_rows
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(2, cfg.jobs * 2))) as pool:
-                for ok, formatted in pool.map(_verify_hit, cand_hits):
+                for ok, formatted, oa_eps, ev_rows, gql_hit, rs_routes, oj_rows, oa_lint, md_rows in pool.map(_verify_hit, cand_hits):
                     if ok and formatted:
                         exposed.append(formatted)
+                        if oa_eps:
+                            openapi_endpoints.update(oa_eps)
+                        if oa_lint:
+                            openapi_lint_rows.update(oa_lint)
+                        if ev_rows:
+                            env_vars_rows.update(ev_rows)
+                        if gql_hit:
+                            graphql_rows.add(gql_hit)
+                        if rs_routes:
+                            robots_sitemap_routes.update(rs_routes)
+                        if oj_rows:
+                            oidc_jwks_rows.update(oj_rows)
+                        if md_rows:
+                            mobile_deeplink_rows.update(md_rows)
                     else:
                         rejected += 1
+            if mobile_deeplink_rows:
+                save_unique(mobile_deeplink_rows, out_dir / "mobile-deeplinks.tsv")
+                logger.log(f"[12_files_dirs] Apps moveis / Deep Links confirmados: {len(mobile_deeplink_rows)}")
+            if openapi_endpoints:
+                save_unique(openapi_endpoints, out_dir / "openapi-extracted-endpoints.txt")
+                logger.log(f"[12_files_dirs] Endpoints extraidos de OpenAPI/Swagger confirmados: {len(openapi_endpoints)}")
+                shadow_rows = detect_shadow_apis(out_dir / "openapi-extracted-endpoints.txt", cfg.dirs["11_endpoints"] / "endpoints-from-js.txt")
+                if shadow_rows:
+                    save_unique(shadow_rows, cfg.dirs["11_endpoints"] / "shadow-apis.tsv")
+                    logger.log(f"[12_files_dirs] Shadow APIs (no JS, ausentes no OpenAPI): {len(shadow_rows)}")
+            if openapi_lint_rows:
+                save_unique(openapi_lint_rows, out_dir / "openapi-security-lint.tsv")
+                logger.log(f"[12_files_dirs] Alertas de seguranca em OpenAPI/Swagger: {len(openapi_lint_rows)}")
+            if env_vars_rows:
+                save_unique(env_vars_rows, out_dir / "env-extracted-vars.tsv")
+                logger.log(f"[12_files_dirs] Variaveis extraidas de .env confirmados: {len(env_vars_rows)}")
+            if graphql_rows:
+                save_unique(graphql_rows, out_dir / "graphql-confirmed.tsv")
+                logger.log(f"[12_files_dirs] Endpoints GraphQL validados: {len(graphql_rows)}")
+            if robots_sitemap_routes:
+                save_unique(robots_sitemap_routes, out_dir / "robots-sitemap-routes.txt")
+                logger.log(f"[12_files_dirs] Rotas extraidas de robots.txt/sitemap.xml: {len(robots_sitemap_routes)}")
+            if oidc_jwks_rows:
+                save_unique(oidc_jwks_rows, out_dir / "oidc-jwks-metadata.tsv")
+                logger.log(f"[12_files_dirs] Metadados OIDC/JWKS confirmados: {len(oidc_jwks_rows)}")
 
         write_fresh_unique(exposed, out_dir / "sensitive-live.txt")
+        agentic_live: list[str] = []
+        agentic_live_rows: set[str] = set()
+        llm_live_rows: set[str] = set()
+        for row in exposed:
+            u_match = URL_RE.findall(row)
+            if not u_match:
+                continue
+            u_path = urllib.parse.urlparse(u_match[0]).path.lower().lstrip("/")
+            if any(u_path == p or u_path.endswith("/" + p) for p in AGENTIC_SENSITIVE_PATHS):
+                agentic_live.append(row)
+                tag = row.split(" ", 1)[0]
+                if ".well-known/agent" in u_path:
+                    asi, llm = "ASI07", "LLM08"
+                elif ".well-known/ai-plugin.json" in u_path or u_path in ("mcp", "mcp/sse") or u_path.endswith(("/mcp", "/mcp/sse")):
+                    asi, llm = "ASI04", "LLM04"
+                elif u_path in ("collections", "api/v1/collections", "v1/schema") or u_path.endswith(("/collections", "/api/v1/collections", "/v1/schema")):
+                    asi, llm = "ASI06", "LLM09"
+                elif u_path.endswith("v1/files"):
+                    asi, llm = "ASI03", "LLM02"
+                elif u_path.endswith("v1/assistants"):
+                    asi, llm = "ASI02", "LLM03"
+                elif u_path.endswith("api/ps"):
+                    asi, llm = "ASI04", "LLM06"
+                else:
+                    asi, llm = "ASI02", "LLM04"
+                agentic_live_rows.add(f"{asi}\tagentic-endpoint-exposed\t{u_match[0]}\t{tag}")
+                llm_live_rows.add(f"{llm}\tllm-endpoint-exposed\t{u_match[0]}\t{tag}")
+        write_fresh_unique(agentic_live, out_dir / "owasp-agentic-ai-live.txt")
+        if agentic_live_rows:
+            save_unique(agentic_live_rows, out_dir / "owasp-agentic-ai-findings.tsv")
+            logger.log(f"[12_files_dirs] Endpoints Agentic/AI confirmados ao vivo: {len(agentic_live)}")
+        if llm_live_rows:
+            save_unique(llm_live_rows, out_dir / "owasp-llm-ai-findings.tsv")
         logger.log(
             f"[12_files_dirs] Arquivos sensiveis confirmados: {len(exposed)} "
             f"(descartados por soft-404/assinatura: {rejected})"
@@ -4156,60 +6735,89 @@ def stage_13_vulnerabilities(cfg: ReconConfig, ckpt: CheckpointManager, logger: 
     logger.banner("13 — TAKEOVER, NUCLEI & EXPOSURE AUDIT")
     out_dir = cfg.dirs[stage]
 
-    # 1. Subdomain Takeover (subzy + takeover.py sobre CNAMEs / subdominios)
+    # 1. Subdomain Takeover + 2. Nuclei (focused + CVE separados em paralelo)
     cname_file = cfg.dirs["02_dns"] / "cname-hosts.txt"
     takeover_in = cname_file if cname_file.exists() and count_lines(cname_file) > 0 else cfg.dirs["01_subdomains"] / "all-subdomains.txt"
-    if takeover_in.exists() and count_lines(takeover_in) > 0:
-        if command_exists("subzy"):
+    live_urls_file = cfg.dirs["06_http"] / "live-urls.txt"
+    nuc_focused = out_dir / "nuclei-focused.jsonl"
+    nuc_cve = out_dir / "nuclei-cve.jsonl"
+    nuc_deep = out_dir / "nuclei-deep.jsonl"
+    nuc_err = out_dir / "nuclei-errors.log"
+    has_nuclei = live_urls_file.exists() and count_lines(live_urls_file) > 0 and command_exists("nuclei")
+
+    def task_subzy() -> None:
+        if takeover_in.exists() and count_lines(takeover_in) > 0 and command_exists("subzy"):
             run_cmd(
                 cfg, ckpt, logger, stage, "subzy",
                 ["subzy", "run", "--targets", str(takeover_in), "--hide_fails", "--https", "--concurrency", "20", "--timeout", "10"],
                 output_file=out_dir / "subzy.txt", timeout=1800, accept_nonzero=True,
             )
+
+    def task_takeover_py() -> None:
         tk_script = next((p for p in (SCRIPT_DIR / "takeover.py", SCRIPT_DIR / "takeover" / "takeover.py") if p.is_file()), None)
-        if tk_script:
+        if tk_script and takeover_in.exists() and count_lines(takeover_in) > 0:
             run_cmd(
                 cfg, ckpt, logger, stage, "takeover-py",
                 [find_repo_python("takeover"), str(tk_script), "-l", str(takeover_in), "-o", str(out_dir / "takeover.txt"), "-T", "3", "-v"],
                 timeout=1800,
             )
 
-    # 2. Nuclei (passada focada em exposicao/misconfig + passada -as no perfil deep)
-    live_urls_file = cfg.dirs["06_http"] / "live-urls.txt"
-    if live_urls_file.exists() and count_lines(live_urls_file) > 0 and command_exists("nuclei"):
-        nuc_focused = out_dir / "nuclei-focused.jsonl"
-        nuc_err = out_dir / "nuclei-errors.log"
+    def task_nuclei_focused() -> None:
+        if not has_nuclei:
+            return
         run_cmd(
             cfg, ckpt, logger, stage, "nuclei-focused",
             [
                 "nuclei", "-l", str(live_urls_file),
-                "-tags", "exposure,misconfig,panel,takeover,token,default-login,cve,config,backup,cors,ssl,headers,ssrf,redirect,lfi,sqli,xss,xxe,ssti,idor,auth-bypass",
-                "-etags", "dos,fuzz",
+                "-tags", "exposure,misconfig,panel,takeover,token,default-login,config,backup,cors,ssl,headers,ssrf,redirect,lfi,sqli,xss,xxe,ssti,idor,auth-bypass,ai,llm,mcp,ollama",
+                "-etags", "dos,fuzz,cve",
                 "-s", "info,low,medium,high,critical,unknown",
                 "-rl", str(cfg.nuclei_rl), "-c", str(cfg.nuclei_conc), "-bs", "10",
                 "-timeout", "10", "-retries", "1", "-stats", "-si", "15", "-duc",
                 "-jsonl", "-o", str(nuc_focused), "-elog", str(nuc_err), "-no-color",
                 *cli_header_args(cfg.headers, "-H"),
             ],
+            timeout=3600,
+        )
+
+    def task_nuclei_cve() -> None:
+        if not has_nuclei or cfg.profile == "fast":
+            return
+        run_cmd(
+            cfg, ckpt, logger, stage, "nuclei-cve",
+            [
+                "nuclei", "-l", str(live_urls_file),
+                "-tags", "cve",
+                "-etags", "dos,fuzz",
+                "-s", "medium,high,critical",
+                "-rl", str(cfg.nuclei_rl), "-c", str(cfg.nuclei_conc), "-bs", "10",
+                "-timeout", "10", "-retries", "1", "-stats", "-si", "15", "-duc",
+                "-jsonl", "-o", str(nuc_cve), "-elog", str(nuc_err), "-no-color",
+                *cli_header_args(cfg.headers, "-H"),
+            ],
             timeout=7200,
         )
-        all_jsonl: list[str] = read_lines(nuc_focused)
-        if cfg.profile == "deep" and not STOP_EVENT.is_set():
-            nuc_deep = out_dir / "nuclei-deep.jsonl"
-            run_cmd(
-                cfg, ckpt, logger, stage, "nuclei-deep",
-                [
-                    "nuclei", "-l", str(live_urls_file), "-as", "-etags", "dos,fuzz",
-                    "-s", "low,medium,high,critical,unknown",
-                    "-rl", str(cfg.nuclei_rl), "-c", str(cfg.nuclei_conc), "-bs", "10",
-                    "-timeout", "10", "-retries", "1", "-stats", "-si", "15", "-duc",
-                    "-jsonl", "-o", str(nuc_deep), "-elog", str(nuc_err), "-no-color",
-                    *cli_header_args(cfg.headers, "-H"),
-                ],
-                timeout=10800,
-            )
-            all_jsonl.extend(read_lines(nuc_deep))
 
+    def task_nuclei_deep() -> None:
+        if not has_nuclei or cfg.profile != "deep":
+            return
+        run_cmd(
+            cfg, ckpt, logger, stage, "nuclei-deep",
+            [
+                "nuclei", "-l", str(live_urls_file), "-as", "-etags", "dos,fuzz",
+                "-s", "low,medium,high,critical,unknown",
+                "-rl", str(cfg.nuclei_rl), "-c", str(cfg.nuclei_conc), "-bs", "10",
+                "-timeout", "10", "-retries", "1", "-stats", "-si", "15", "-duc",
+                "-jsonl", "-o", str(nuc_deep), "-elog", str(nuc_err), "-no-color",
+                *cli_header_args(cfg.headers, "-H"),
+            ],
+            timeout=10800,
+        )
+
+    run_tasks_parallel(cfg, [task_subzy, task_takeover_py, task_nuclei_focused, task_nuclei_cve, task_nuclei_deep])
+
+    if has_nuclei and not STOP_EVENT.is_set():
+        all_jsonl: list[str] = read_lines(nuc_focused) + read_lines(nuc_cve) + read_lines(nuc_deep)
         if all_jsonl:
             merged_jsonl = out_dir / "nuclei.jsonl"
             write_fresh_unique(all_jsonl, merged_jsonl)
@@ -4226,7 +6834,7 @@ def stage_13_vulnerabilities(cfg: ReconConfig, ckpt: CheckpointManager, logger: 
                 tid = str(rec.get("template-id") or "")
                 tsv_rows.add(f"{sev}\t{tid}\t{name}\t{matched}")
             save_unique(tsv_rows, out_dir / "nuclei-findings.tsv", cfg.dirs["diffs"] / "new-nuclei.txt")
-            logger.log(f"[13_vulnerabilities] Nuclei findings unicos: {len(tsv_rows)}")
+            logger.log(f"[13_vulnerabilities] Nuclei findings unicos (focused+cve+deep): {len(tsv_rows)}")
 
     # 3. Funil de reflexao em parametros (apenas URLs unicas com query string -> reflexao -> verificacao)
     params_file = cfg.dirs["08_urls"] / "params-urls.txt"
@@ -4306,6 +6914,9 @@ def stage_14_reports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         ("Candidatos OWASP A03 (Injection)", d["11_endpoints"] / "owasp-a03-injection-params.txt"),
         ("Superficie OWASP A07 (Auth)", d["11_endpoints"] / "owasp-a07-auth-endpoints.txt"),
         ("Candidatos OWASP A10 (SSRF)", d["11_endpoints"] / "owasp-a10-ssrf-candidates.txt"),
+        ("Superficie Agentic/AI (OWASP ASI)", d["11_endpoints"] / "owasp-agentic-ai-surface.txt"),
+        ("Endpoints Agentic/AI confirmados", d["12_files_dirs"] / "owasp-agentic-ai-live.txt"),
+        ("Indicadores OWASP Agentic (ASI01-ASI10)", d["11_endpoints"] / "owasp-agentic-ai-findings.tsv"),
         ("Arquivos sensiveis (200/403)", d["12_files_dirs"] / "sensitive-live.txt"),
         ("Nuclei findings", d["13_vulnerabilities"] / "nuclei-findings.tsv"),
         ("Subzy findings", d["13_vulnerabilities"] / "subzy.txt"),
@@ -4363,6 +6974,177 @@ def stage_14_reports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         f"| **A07 — Auth Failures** | {owasp_audit_counts['A07']} (Cookies) | {count_lines(d['11_endpoints'] / 'owasp-a07-auth-endpoints.txt')} (`owasp-a07-auth-endpoints.txt`) |",
         f"| **A10 — SSRF** | — | {count_lines(d['11_endpoints'] / 'owasp-a10-ssrf-candidates.txt')} (`owasp-a10-ssrf-candidates.txt`) |",
         "",
+    ])
+
+    asi_counts: dict[str, int] = {f"ASI{i:02d}": 0 for i in range(1, 11)}
+    for row in read_lines(d["11_endpoints"] / "owasp-agentic-ai-findings.tsv"):
+        code = row.split("\t", 1)[0].strip().upper()
+        if code in asi_counts:
+            asi_counts[code] += 1
+
+    llm_counts: dict[str, int] = {f"LLM{i:02d}": 0 for i in range(1, 11)}
+    for row in read_lines(d["11_endpoints"] / "owasp-llm-ai-findings.tsv"):
+        code = row.split("\t", 1)[0].strip().upper()
+        if code in llm_counts:
+            llm_counts[code] += 1
+
+    lines.extend([
+        "## Superficie Agentic / AI (OWASP Top 10 for Agentic Applications 2026 — ASI01–ASI10)",
+        "",
+        "| Codigo | Superficie / Indicadores | Evidencia |",
+        "|---|---:|---|",
+        f"| **ASI01 — Agent Goal Hijack** | {asi_counts['ASI01']} | `owasp-agentic-ai-findings.tsv` |",
+        f"| **ASI02 — Tool Misuse & Exploitation** | {asi_counts['ASI02']} | `owasp-agentic-ai-findings.tsv` |",
+        f"| **ASI03 — Identity & Privilege Abuse** | {asi_counts['ASI03']} | `secrets-consolidated.tsv` |",
+        f"| **ASI04 — Agentic Supply Chain (MCP/Stacks)** | {asi_counts['ASI04']} | `owasp-agentic-ai-findings.tsv` |",
+        f"| **ASI05 — Unexpected Code Execution (RCE)** | {asi_counts['ASI05']} | `owasp-agentic-ai-findings.tsv` |",
+        f"| **ASI06 — Memory & Context Poisoning (RAG/Vector)** | {asi_counts['ASI06']} | `owasp-agentic-ai-findings.tsv` |",
+        f"| **ASI07 — Insecure Inter-Agent Comm. (A2A)** | {asi_counts['ASI07']} | `owasp-agentic-ai-live.txt` |",
+        f"| **ASI08 — Cascading Failures (Orchestration)** | {asi_counts['ASI08']} | `owasp-agentic-ai-findings.tsv` |",
+        f"| **ASI09 — Human-Agent Trust Exploitation (HITL)** | {asi_counts['ASI09']} | `owasp-agentic-ai-findings.tsv` |",
+        f"| **ASI10 — Rogue Agents (Autonomous/Daemons)** | {asi_counts['ASI10']} | `owasp-agentic-ai-findings.tsv` |",
+        f"| **Endpoints AI/Agentes Confirmados (200/403)** | {count_lines(d['12_files_dirs'] / 'owasp-agentic-ai-live.txt')} | `owasp-agentic-ai-live.txt` |",
+        "",
+        "## Superficie LLM (OWASP Top 10 for LLM Applications 2026 — LLM01–LLM10)",
+        "",
+        "| Codigo | Superficie / Indicadores | Evidencia |",
+        "|---|---:|---|",
+        f"| **LLM01 — Prompt Injection** | {llm_counts['LLM01']} | `owasp-llm-ai-findings.tsv` |",
+        f"| **LLM02 — Sensitive Information Disclosure** | {llm_counts['LLM02']} | `owasp-llm-ai-findings.tsv` |",
+        f"| **LLM03 — Excessive Agency** | {llm_counts['LLM03']} | `owasp-llm-ai-findings.tsv` |",
+        f"| **LLM04 — Supply Chain** | {llm_counts['LLM04']} | `owasp-llm-ai-findings.tsv` |",
+        f"| **LLM05 — Data and Model Poisoning** | {llm_counts['LLM05']} | `owasp-llm-ai-findings.tsv` |",
+        f"| **LLM06 — Unbounded Consumption** | {llm_counts['LLM06']} | `owasp-llm-ai-findings.tsv` |",
+        f"| **LLM07 — Misinformation** | {llm_counts['LLM07']} | `owasp-llm-ai-findings.tsv` |",
+        f"| **LLM08 — Hidden Context Exposure** | {llm_counts['LLM08']} | `owasp-llm-ai-findings.tsv` |",
+        f"| **LLM09 — Vector and Embedding Weaknesses** | {llm_counts['LLM09']} | `owasp-llm-ai-findings.tsv` |",
+        f"| **LLM10 — Improper Output Handling** | {llm_counts['LLM10']} | `owasp-llm-ai-findings.tsv` |",
+        "",
+        "## Cloud / PaaS / BaaS / Bancos de Dados Online (Vercel, Supabase, Firebase, etc.)",
+        "",
+        "| Categoria | Total | Arquivo |",
+        "|---|---:|---|",
+        f"| **Secrets / Connection Strings (Cloud/BaaS/DB)** | {count_lines(d['10_secrets'] / 'cloud-baas-db-secrets.tsv')} | `cloud-baas-db-secrets.tsv` |",
+        f"| **Endpoints / Buckets / Projetos (Vercel, Supabase, Firebase, Neon, etc.)** | {count_lines(d['11_endpoints'] / 'cloud-baas-db-endpoints.tsv')} | `cloud-baas-db-endpoints.tsv` |",
+        f"| **URLs Deduplicadas Semanticamente (IDs/UUIDs)** | {count_lines(d['11_endpoints'] / 'urls-dedup-semantic.txt')} | `urls-dedup-semantic.txt` |",
+        f"| **Arquivos Extraidos de Source Maps (.js.map)** | {count_lines(d['11_endpoints'] / 'sourcemap-sources.txt')} | `sourcemap-sources.txt` |",
+        f"| **Endpoints Extraidos de OpenAPI / Swagger** | {count_lines(d['12_files_dirs'] / 'openapi-extracted-endpoints.txt')} | `openapi-extracted-endpoints.txt` |",
+        f"| **Rotas de Frameworks (Next.js / Nuxt / Vite)** | {count_lines(d['11_endpoints'] / 'framework-routes.txt')} | `framework-routes.txt` |",
+        f"| **Variaveis Extraidas de .env Confirmados** | {count_lines(d['12_files_dirs'] / 'env-extracted-vars.tsv')} | `env-extracted-vars.tsv` |",
+        f"| **Endpoints GraphQL Validados (Introspeccao)** | {count_lines(d['12_files_dirs'] / 'graphql-confirmed.tsv')} | `graphql-confirmed.tsv` |",
+        f"| **CORS com Reflexao de Origin Confirmada** | {count_lines(d['06_http'] / 'cors-confirmed.tsv')} | `cors-confirmed.tsv` |",
+        f"| **Buckets Publicos Confirmados (S3/GCS/Azure/R2)** | {count_lines(d['12_files_dirs'] / 'public-buckets-confirmed.tsv')} | `public-buckets-confirmed.tsv` |",
+        f"| **Paineis / Docs de API Expostos (Passivo)** | {count_lines(d['06_http'] / 'exposed-panels-docs.tsv')} | `exposed-panels-docs.tsv` |",
+        f"| **Dominios Extraidos de TLS SANs** | {count_lines(d['11_endpoints'] / 'tls-san-hosts.txt')} | `tls-san-hosts.txt` |",
+        f"| **Rotas Extraidas de robots.txt / sitemap.xml** | {count_lines(d['12_files_dirs'] / 'robots-sitemap-routes.txt')} | `robots-sitemap-routes.txt` |",
+        f"| **Dominios Extraidos de CSP (Terceiros/APIs)** | {count_lines(d['11_endpoints'] / 'csp-discovered-domains.tsv')} | `csp-discovered-domains.tsv` |",
+        f"| **Diretivas CSP Permissivas** | {count_lines(d['06_http'] / 'csp-weaknesses.tsv')} | `csp-weaknesses.tsv` |",
+        f"| **Metadados OIDC / JWKS Confirmados** | {count_lines(d['12_files_dirs'] / 'oidc-jwks-metadata.tsv')} | `oidc-jwks-metadata.tsv` |",
+        f"| **Superficie RBAC / Roles / Feature Flags (JS)** | {count_lines(d['10_secrets'] / 'rbac-surface.tsv')} | `rbac-surface.tsv` |",
+        f"| **Drift de Ambientes (dev/staging/qa vs prod)** | {count_lines(d['11_endpoints'] / 'env-drift.tsv')} | `env-drift.tsv` |",
+        f"| **Shadow APIs (JS vs OpenAPI)** | {count_lines(d['11_endpoints'] / 'shadow-apis.tsv')} | `shadow-apis.tsv` |",
+        f"| **Candidatos Source->Sink em JS** | {count_lines(d['10_secrets'] / 'js-taint-candidates.tsv')} | `js-taint-candidates.tsv` |",
+        f"| **Protocolos Real-Time (WS/Socket.IO/gRPC/SSE)** | {count_lines(d['10_secrets'] / 'realtime-protocols-surface.tsv')} | `realtime-protocols-surface.tsv` |",
+        f"| **Fronteiras de Confianca (postMessage/OAuth)** | {count_lines(d['10_secrets'] / 'trust-boundaries-surface.tsv')} | `trust-boundaries-surface.tsv` |",
+        f"| **Fronteiras Multi-Tenant (Params/Headers)** | {count_lines(d['11_endpoints'] / 'tenant-boundaries.tsv')} | `tenant-boundaries.tsv` |",
+        f"| **Topologia de Proxies / Gateways** | {count_lines(d['06_http'] / 'proxy-topology.tsv')} | `proxy-topology.tsv` |",
+        f"| **Postura DNS + SaaS Corporativo (SPF/DMARC/TXT)** | {count_lines(d['02_dns'] / 'dns-posture-and-saas.tsv')} | `dns-posture-and-saas.tsv` |",
+        f"| **Postura TLS / Ciphers / Wildcard Reuso** | {count_lines(d['06_http'] / 'tls-crypto-posture.tsv')} | `tls-crypto-posture.tsv` |",
+        f"| **Modulos WebAssembly (.wasm) e Service Workers** | {count_lines(d['11_endpoints'] / 'wasm-and-sw-surface.tsv')} | `wasm-and-sw-surface.tsv` |",
+        f"| **Modelos de IA/ML Client-Side (ONNX/GGUF/TFJS)** | {count_lines(d['11_endpoints'] / 'client-ml-models.tsv')} | `client-ml-models.tsv` |",
+        f"| **Auditoria de Criptografia Client-Side (JS)** | {count_lines(d['10_secrets'] / 'js-crypto-audit.tsv')} | `js-crypto-audit.tsv` |",
+        f"| **Apps Moveis / Deep Links (iOS/Android)** | {count_lines(d['12_files_dirs'] / 'mobile-deeplinks.tsv')} | `mobile-deeplinks.tsv` |",
+        f"| **Superficie Web3 / RPC / Wallets (JS)** | {count_lines(d['10_secrets'] / 'web3-surface.tsv')} | `web3-surface.tsv` |",
+        f"| **Flags de Debug / Mock / Bypass em Producao (JS)** | {count_lines(d['10_secrets'] / 'debug-and-mock-surface.tsv')} | `debug-and-mock-surface.tsv` |",
+        f"| **Estado Hidratado / Configs Client-Side (__ENV__/__NEXT_DATA__)** | {count_lines(d['10_secrets'] / 'hydrated-state-leaks.tsv')} | `hydrated-state-leaks.tsv` |",
+        f"| **Superficie de Pagamentos / Billing / Webhooks** | {count_lines(d['11_endpoints'] / 'payment-and-webhook-surface.tsv')} | `payment-and-webhook-surface.tsv` |",
+        f"| **CNAMEs Orfaos / Dangling DNS (NXDOMAIN)** | {count_lines(d['11_endpoints'] / 'dangling-cnames.tsv')} | `dangling-cnames.tsv` |",
+        "",
+    ])
+
+    asset_graph = build_asset_relationship_graph(d)
+    write_text(d["14_reports"] / "asset-graph.json", json.dumps(asset_graph, indent=2, ensure_ascii=False) + "\n")
+    risk_chains = correlate_risk_chains(d, asset_graph)
+    if risk_chains:
+        save_unique(risk_chains, d["14_reports"] / "risk-chains.tsv")
+        lines.extend([
+            "## Cadeias de Risco Correlacionadas (Compound Findings)",
+            "",
+            "| Severidade | Cadeia | Alvo | Detalhe |",
+            "|---|---|---|---|",
+        ])
+        for row in sorted(risk_chains):
+            p = row.split("\t")
+            if len(p) >= 4:
+                lines.append(f"| **{p[0]}** | `{p[1]}` | `{p[2]}` | {p[3]} |")
+        lines.append("")
+
+    priority_targets = compute_priority_targets(d, top_n=20)
+    if priority_targets:
+        lines.extend([
+            "## Top Ativos Priorizados (Score de Achados Confirmados)",
+            "",
+            "| Score | Ativo | Sinais Confirmados |",
+            "|---:|---|---|",
+        ])
+        for sc, host, tags in priority_targets:
+            lines.append(f"| {sc} | `{host}` | {tags} |")
+        lines.append("")
+
+    summary_payload = {
+        "target": cfg.target,
+        "run_id": cfg.run_id,
+        "generated_at": now_str(),
+        "owasp_web_passive": owasp_audit_counts,
+        "owasp_agentic_2026": asi_counts,
+        "owasp_llm_2026": llm_counts,
+        "validation_metrics": {
+            "cloud_baas_db_secrets": count_lines(d["10_secrets"] / "cloud-baas-db-secrets.tsv"),
+            "cloud_baas_db_endpoints": count_lines(d["11_endpoints"] / "cloud-baas-db-endpoints.tsv"),
+            "urls_dedup_semantic": count_lines(d["11_endpoints"] / "urls-dedup-semantic.txt"),
+            "sourcemap_sources": count_lines(d["11_endpoints"] / "sourcemap-sources.txt"),
+            "openapi_endpoints": count_lines(d["12_files_dirs"] / "openapi-extracted-endpoints.txt"),
+            "framework_routes": count_lines(d["11_endpoints"] / "framework-routes.txt"),
+            "env_extracted_vars": count_lines(d["12_files_dirs"] / "env-extracted-vars.tsv"),
+            "graphql_confirmed": count_lines(d["12_files_dirs"] / "graphql-confirmed.tsv"),
+            "cors_confirmed": count_lines(d["06_http"] / "cors-confirmed.tsv"),
+            "public_buckets_confirmed": count_lines(d["12_files_dirs"] / "public-buckets-confirmed.tsv"),
+            "exposed_panels_docs": count_lines(d["06_http"] / "exposed-panels-docs.tsv"),
+            "tls_san_hosts": count_lines(d["11_endpoints"] / "tls-san-hosts.txt"),
+            "robots_sitemap_routes": count_lines(d["12_files_dirs"] / "robots-sitemap-routes.txt"),
+            "dangling_cnames": count_lines(d["11_endpoints"] / "dangling-cnames.tsv"),
+        },
+        "priority_targets": [{"score": sc, "target": host, "signals": tags} for sc, host, tags in priority_targets],
+    }
+    summary_path = d["14_reports"] / "SUMMARY.json"
+    prev_summary_path = d["14_reports"] / "SUMMARY.prev.json"
+    if summary_path.exists():
+        try:
+            prev_data = json.loads(summary_path.read_text(encoding="utf-8", errors="ignore"))
+            write_text(prev_summary_path, json.dumps(prev_data, indent=2, ensure_ascii=False) + "\n")
+            prev_metrics = prev_data.get("validation_metrics") or {}
+            cur_metrics = summary_payload.get("validation_metrics") or {}
+            deltas = [
+                (k, int(cur_metrics[k]) - int(prev_metrics.get(k, 0)), int(cur_metrics[k]))
+                for k in cur_metrics
+                if int(cur_metrics[k]) != int(prev_metrics.get(k, 0))
+            ]
+            if deltas:
+                lines.extend([
+                    "## Delta vs Execucao Anterior (Continuous ASM)",
+                    "",
+                    "| Metrica | Variacao | Atual |",
+                    "|---|---:|---:|",
+                ])
+                for mk, diff, cur_v in deltas:
+                    sign = f"+{diff}" if diff > 0 else str(diff)
+                    lines.append(f"| `{mk}` | {sign} | {cur_v} |")
+                lines.append("")
+        except Exception:
+            pass
+    write_text(summary_path, json.dumps(summary_payload, indent=2, ensure_ascii=False) + "\n")
+
+    lines.extend([
         f"## Novos Ativos Nesta Execucao (Run `{cfg.run_id}`)",
         "",
         "| Tipo | Novos |",
@@ -4386,7 +7168,82 @@ def stage_14_reports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
     techs = read_lines(d["07_technologies"] / "httpx-technologies.txt")
     if techs:
         lines.extend(["", "## Tecnologias Detectadas (httpx)", ""])
-        lines.extend(f"- `{t}`" for t in techs[:80])
+        lines.extend(f"- `{t}`" for t in techs)
+
+    # Detalhamento completo inline de todos os achados de cada ferramenta/modulo
+    detailed_sections: tuple[tuple[str, Path], ...] = (
+        ("URLs Vivas / Ativas (httpx)", d["06_http"] / "live-urls.txt"),
+        ("Subdominios Resolvidos (DNS)", d["02_dns"] / "resolved-subdomains.txt"),
+        ("IPv4 de Origem (nao-CDN)", d["03_ips"] / "origin-ips.txt"),
+        ("Portas Abertas (naabu)", d["04_ports"] / "naabu-ports.txt"),
+        ("Secrets Consolidados (8 motores + AI + Cloud/BaaS)", d["10_secrets"] / "secrets-consolidated.tsv"),
+        ("Secrets Cloud / PaaS / BaaS / Bancos de Dados", d["10_secrets"] / "cloud-baas-db-secrets.tsv"),
+        ("Endpoints Cloud / PaaS / BaaS / Bancos de Dados", d["11_endpoints"] / "cloud-baas-db-endpoints.tsv"),
+        ("Arquivos Sensiveis Confirmados ao Vivo (200/403)", d["12_files_dirs"] / "sensitive-live.txt"),
+        ("Variaveis Extraidas de .env Confirmados", d["12_files_dirs"] / "env-extracted-vars.tsv"),
+        ("Vulnerabilidades Nuclei", d["13_vulnerabilities"] / "nuclei-findings.tsv"),
+        ("Achados Dalfox (XSS)", d["13_vulnerabilities"] / "dalfox.txt"),
+        ("Achados Subzy (Subdomain Takeover)", d["13_vulnerabilities"] / "subzy.txt"),
+        ("CNAMEs Orfaos / Dangling DNS", d["11_endpoints"] / "dangling-cnames.tsv"),
+        ("CORS com Reflexao de Origin Confirmada", d["06_http"] / "cors-confirmed.tsv"),
+        ("Auditoria Passiva de Headers / Cookies / TLS", d["06_http"] / "security-headers-audit.tsv"),
+        ("Endpoints Agentic / AI Confirmados ao Vivo", d["12_files_dirs"] / "owasp-agentic-ai-live.txt"),
+        ("Indicadores OWASP Agentic 2026 (ASI01-ASI10)", d["11_endpoints"] / "owasp-agentic-ai-findings.tsv"),
+        ("Indicadores OWASP LLM 2026 (LLM01-LLM10)", d["11_endpoints"] / "owasp-llm-ai-findings.tsv"),
+        ("Endpoints GraphQL Validados (Introspeccao)", d["12_files_dirs"] / "graphql-confirmed.tsv"),
+        ("Buckets Publicos Confirmados (S3/GCS/Azure/R2)", d["12_files_dirs"] / "public-buckets-confirmed.tsv"),
+        ("Paineis e Docs de API Expostos", d["06_http"] / "exposed-panels-docs.tsv"),
+        ("Endpoints Extraidos de OpenAPI / Swagger", d["12_files_dirs"] / "openapi-extracted-endpoints.txt"),
+        ("Alertas de Seguranca OpenAPI / Swagger", d["12_files_dirs"] / "openapi-security-lint.tsv"),
+        ("Shadow APIs (JS vs OpenAPI)", d["11_endpoints"] / "shadow-apis.tsv"),
+        ("Metadados OIDC / JWKS Confirmados", d["12_files_dirs"] / "oidc-jwks-metadata.tsv"),
+        ("Apps Moveis / Deep Links (iOS/Android)", d["12_files_dirs"] / "mobile-deeplinks.tsv"),
+        ("Candidatos Source->Sink em JS", d["10_secrets"] / "js-taint-candidates.tsv"),
+        ("Auditoria de Criptografia Client-Side (JS)", d["10_secrets"] / "js-crypto-audit.tsv"),
+        ("Flags de Debug / Mock / Bypass em Producao (JS)", d["10_secrets"] / "debug-and-mock-surface.tsv"),
+        ("Estado Hidratado / Configs Client-Side", d["10_secrets"] / "hydrated-state-leaks.tsv"),
+        ("Vazamentos de Infraestrutura Interna", d["10_secrets"] / "internal-infra-leaks.tsv"),
+        ("Superficie RBAC / Roles / Feature Flags (JS)", d["10_secrets"] / "rbac-surface.tsv"),
+        ("Protocolos Real-Time (WS/Socket.IO/gRPC/SSE)", d["10_secrets"] / "realtime-protocols-surface.tsv"),
+        ("Fronteiras de Confianca (postMessage/OAuth)", d["10_secrets"] / "trust-boundaries-surface.tsv"),
+        ("Fronteiras Multi-Tenant (Params/Headers)", d["11_endpoints"] / "tenant-boundaries.tsv"),
+        ("Superficie de Pagamentos / Billing / Webhooks", d["11_endpoints"] / "payment-and-webhook-surface.tsv"),
+        ("Postura DNS + SaaS Corporativo (SPF/DMARC/TXT)", d["02_dns"] / "dns-posture-and-saas.tsv"),
+        ("Postura TLS / Ciphers / Wildcard Reuso", d["06_http"] / "tls-crypto-posture.tsv"),
+        ("Modulos WebAssembly (.wasm) e Service Workers", d["11_endpoints"] / "wasm-and-sw-surface.tsv"),
+        ("Modelos de IA/ML Client-Side (ONNX/GGUF/TFJS)", d["11_endpoints"] / "client-ml-models.tsv"),
+        ("Superficie Web3 / RPC / Wallets (JS)", d["10_secrets"] / "web3-surface.tsv"),
+        ("Rotas de Frameworks (Next.js / Nuxt / Vite)", d["11_endpoints"] / "framework-routes.txt"),
+        ("Rotas Extraidas de robots.txt / sitemap.xml", d["12_files_dirs"] / "robots-sitemap-routes.txt"),
+        ("Dominios Extraidos de TLS SANs", d["11_endpoints"] / "tls-san-hosts.txt"),
+        ("Topologia de Proxies / Gateways", d["06_http"] / "proxy-topology.tsv"),
+        ("Drift de Ambientes (dev/staging/qa vs prod)", d["11_endpoints"] / "env-drift.tsv"),
+        ("Diretivas CSP Permissivas", d["06_http"] / "csp-weaknesses.tsv"),
+        ("Dominios Extraidos de CSP", d["11_endpoints"] / "csp-discovered-domains.tsv"),
+        ("Scripts de Terceiros (Supply Chain)", d["11_endpoints"] / "third-party-scripts.tsv"),
+        ("Source Maps (.js.map) Extraidos", d["11_endpoints"] / "sourcemap-sources.txt"),
+    )
+
+    lines.extend(["", "---", "", "## Detalhamento Completo de Todos os Achados", ""])
+    any_detail = False
+    for sec_title, sec_path in detailed_sections:
+        items = read_lines(sec_path)
+        if not items:
+            continue
+        any_detail = True
+        lines.extend([
+            f"<details>",
+            f"<summary><strong>{sec_title}</strong> ({len(items)} registros — <code>{sec_path.name}</code>)</summary>",
+            "",
+            "```text",
+            *items,
+            "```",
+            "",
+            "</details>",
+            "",
+        ])
+    if not any_detail:
+        lines.append("_Nenhum achado detalhado registrado nesta execucao._")
 
     write_text(cfg.report_path, "\n".join(lines) + "\n")
     ckpt.mark_stage(stage, "DONE")
