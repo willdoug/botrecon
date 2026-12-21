@@ -24,8 +24,11 @@ import os
 import platform
 import queue
 import re
+import secrets
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -546,6 +549,289 @@ def is_blocked_proxy_target(target_str: str, cdn_ips: set[str], cdn_hosts: set[s
     return detect_proxy_ip(addr) is not None
 
 
+def make_permissive_ssl_context() -> ssl.SSLContext:
+    return ssl._create_unverified_context()
+
+
+def http_fetch_bytes(
+    url: str,
+    max_bytes: int = 16384,
+    timeout: int = 10,
+    extra_headers: Optional[Iterable[str]] = None,
+) -> tuple[int, str, bytes]:
+    req_headers = {"User-Agent": "Mozilla/5.0"}
+    for h in extra_headers or ():
+        if ":" in h:
+            k, v = h.split(":", 1)
+            if k.strip():
+                req_headers[k.strip()] = v.strip()
+    req = urllib.request.Request(url, headers=req_headers)
+    ctx = make_permissive_ssl_context()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            ct = str(resp.headers.get("Content-Type", "") or "")
+            body = resp.read(max_bytes)
+            return status, ct, body
+    except urllib.error.HTTPError as err:
+        try:
+            ct = str(err.headers.get("Content-Type", "") or "") if err.headers else ""
+            body = err.read(max_bytes)
+        except Exception:
+            ct, body = "", b""
+        return int(err.code or 0), ct, body
+    except Exception:
+        return 0, "", b""
+
+
+def cli_header_args(headers: Iterable[str], flag: str = "-H") -> list[str]:
+    args: list[str] = []
+    for h in headers:
+        s = str(h).strip()
+        if s:
+            args.extend([flag, s])
+    return args
+
+
+def audit_http_security_record(rec: dict) -> list[tuple[str, str, str, str]]:
+    """Passive OWASP A01/A02/A05/A07 audit over a single httpx.jsonl record (headers, CORS, cookies, TLS)."""
+    findings: list[tuple[str, str, str, str]] = []
+    sc = int(rec.get("status_code") or 0)
+    url = str(rec.get("url") or "").strip()
+    if sc <= 0 or not url:
+        return findings
+
+    is_https = url.lower().startswith("https://")
+    raw_hdrs = rec.get("header")
+    hdrs: dict[str, str] = {}
+    cookies_raw: list[str] = []
+    if isinstance(raw_hdrs, dict):
+        for k, v in raw_hdrs.items():
+            nk = str(k).strip().lower().replace("_", "-")
+            if nk == "set-cookie":
+                if isinstance(v, list):
+                    cookies_raw.extend(str(x) for x in v if str(x).strip())
+                elif str(v).strip():
+                    cookies_raw.append(str(v))
+            if isinstance(v, list):
+                hdrs[nk] = "; ".join(str(x).strip() for x in v if str(x).strip())
+            else:
+                hdrs[nk] = str(v).strip()
+
+    if hdrs:
+        if is_https and "strict-transport-security" not in hdrs:
+            findings.append(("A02", "low", "missing-hsts", "HSTS ausente em HTTPS"))
+        csp = hdrs.get("content-security-policy", "")
+        if not csp:
+            findings.append(("A05", "low", "missing-csp", "CSP ausente"))
+        if "x-frame-options" not in hdrs and "frame-ancestors" not in csp.lower():
+            findings.append(("A05", "low", "missing-clickjacking-protection", "X-Frame-Options e CSP frame-ancestors ausentes"))
+        if "x-content-type-options" not in hdrs:
+            findings.append(("A05", "info", "missing-xcto", "X-Content-Type-Options ausente"))
+
+        for leak_key in ("x-powered-by", "x-aspnet-version", "x-aspnetmvc-version"):
+            val = hdrs.get(leak_key, "")
+            if val:
+                findings.append(("A05", "info", "version-header-disclosure", f"{leak_key}: {val[:80]}"))
+        srv = hdrs.get("server", "")
+        if srv and re.search(r"/\d", srv):
+            findings.append(("A05", "info", "version-header-disclosure", f"server: {srv[:80]}"))
+
+        acao = hdrs.get("access-control-allow-origin", "").strip()
+        acac = hdrs.get("access-control-allow-credentials", "").strip().lower()
+        if acao == "*" and acac == "true":
+            findings.append(("A01", "high", "cors-wildcard-credentials", "ACAO=* com ACAC=true"))
+        elif acao.lower() == "null" and acac == "true":
+            findings.append(("A01", "high", "cors-null-credentials", "ACAO=null com ACAC=true"))
+        elif acao == "*":
+            findings.append(("A05", "info", "cors-wildcard", "ACAO=*"))
+
+        session_markers = ("session", "sess", "sid", "token", "auth", "jwt", "jsessionid", "phpsessid", "asp.net", "connect.sid", "csrftoken")
+        for c_str in cookies_raw:
+            cname = c_str.split("=", 1)[0].strip()[:40] or "cookie"
+            clow = c_str.lower()
+            if any(m in cname.lower() for m in session_markers) and "httponly" not in clow:
+                findings.append(("A07", "medium", "cookie-missing-httponly", f"Cookie {cname} sem HttpOnly"))
+            if is_https and "secure" not in clow:
+                findings.append(("A02", "low", "cookie-missing-secure", f"Cookie {cname} sem flag Secure em HTTPS"))
+            if "samesite" not in clow:
+                findings.append(("A01", "info", "cookie-missing-samesite", f"Cookie {cname} sem SameSite"))
+
+    tls_info = rec.get("tls")
+    if isinstance(tls_info, dict):
+        tls_ver = str(tls_info.get("tls_version") or "").strip().lower()
+        if tls_ver in ("tls10", "tls11", "ssl30", "tls 1.0", "tls 1.1", "ssl 3.0"):
+            findings.append(("A02", "medium", "deprecated-tls", f"Versao TLS obsoleta: {tls_ver}"))
+        if tls_info.get("expired") is True:
+            findings.append(("A02", "medium", "tls-expired-cert", "Certificado TLS expirado"))
+        if tls_info.get("self_signed") is True:
+            findings.append(("A02", "low", "tls-self-signed", "Certificado TLS autoassinado"))
+        if tls_info.get("mismatched") is True:
+            findings.append(("A02", "low", "tls-hostname-mismatch", "Hostname mismatch no certificado TLS"))
+
+    return findings
+
+
+def classify_owasp_candidates(urls: Iterable[str], endpoints: Iterable[str]) -> dict[str, set[str]]:
+    """Pure-Python OWASP candidate triage (works without optional gf)."""
+    idor_params = {
+        "id", "uid", "user", "userid", "user_id", "account", "account_id",
+        "order", "order_id", "doc", "doc_id", "profile", "role", "admin",
+        "tenant", "org", "org_id", "member_id", "invoice", "invoice_id",
+        "file_id", "uuid", "customer", "customer_id", "record", "item_id",
+    }
+    redirect_params = {
+        "next", "url", "redirect", "redirect_uri", "redirect_url", "return",
+        "return_url", "returnto", "goto", "dest", "destination", "continue",
+        "target", "callback", "rurl", "out", "to", "forward", "redir",
+    }
+    injection_params = {
+        "q", "query", "search", "s", "filter", "sort", "order", "orderby",
+        "where", "table", "file", "filename", "path", "filepath", "page",
+        "template", "tpl", "include", "folder", "dir", "cmd", "exec", "run",
+        "ping", "eval", "lang", "locale", "cat", "category", "type", "view",
+    }
+    ssrf_params = {
+        "url", "uri", "webhook", "callback", "feed", "fetch", "proxy", "load",
+        "import", "download", "src", "source", "image_url", "img_url",
+        "avatar_url", "pdf", "endpoint", "site", "domain", "host", "port",
+        "link", "remote", "resource",
+    }
+    auth_markers = (
+        "/login", "/signin", "/signup", "/register", "/logout", "/oauth",
+        "/sso", "/saml", "/token", "/jwt", "/auth", "/reset", "/forgot",
+        "/password", "/mfa", "/2fa", "/session",
+    )
+    idor_path_re = re.compile(
+        r"/(?:users?|accounts?|orders?|invoices?|profiles?|docs?|files?|customers?|orgs?|members?|admin)/\d+",
+        re.I,
+    )
+
+    buckets: dict[str, set[str]] = {
+        "a01_idor": set(),
+        "a01_redirect": set(),
+        "a03_injection": set(),
+        "a07_auth": set(),
+        "a10_ssrf": set(),
+    }
+
+    for u in urls:
+        u = str(u).strip()
+        if not u:
+            continue
+        try:
+            parsed = urllib.parse.urlparse(u)
+        except ValueError:
+            continue
+        path_low = (parsed.path or "").lower()
+        if any(m in path_low for m in auth_markers):
+            buckets["a07_auth"].add(u)
+        if idor_path_re.search(parsed.path or ""):
+            buckets["a01_idor"].add(u)
+        if parsed.query:
+            q_keys = {k.strip().lower() for k, _ in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if k.strip()}
+            if q_keys & idor_params:
+                buckets["a01_idor"].add(u)
+            if q_keys & redirect_params:
+                buckets["a01_redirect"].add(u)
+            if q_keys & injection_params:
+                buckets["a03_injection"].add(u)
+            if q_keys & ssrf_params:
+                buckets["a10_ssrf"].add(u)
+
+    for ep in endpoints:
+        ep_s = str(ep).strip()
+        if not ep_s:
+            continue
+        ep_low = ep_s.lower()
+        if any(m in ep_low for m in auth_markers):
+            buckets["a07_auth"].add(ep_s)
+        if idor_path_re.search(ep_s):
+            buckets["a01_idor"].add(ep_s)
+
+    return buckets
+
+
+def detect_dns_wildcard(domain: str, probes: int = 3) -> set[str]:
+    """Resolve random impossible subdomains to detect wildcard DNS IPs without breaking dnsx record queries."""
+    resolved_sets: list[set[str]] = []
+    for _ in range(max(2, probes)):
+        fqdn = f"rb-wc-{secrets.token_hex(6)}.{domain}"
+        try:
+            infos = socket.getaddrinfo(fqdn, None)
+            ips = {str(info[4][0]).strip().lower() for info in infos if info and len(info) >= 5 and info[4]}
+            if ips:
+                resolved_sets.append(ips)
+        except OSError:
+            continue
+    if len(resolved_sets) >= 2:
+        union_ips: set[str] = set()
+        for s in resolved_sets:
+            union_ips.update(s)
+        return union_ips
+    return set()
+
+
+def validate_sensitive_response(
+    url: str,
+    status_code: int,
+    content_type: str,
+    body: bytes,
+    baseline: Optional[tuple[int, int, str]] = None,
+) -> tuple[bool, str]:
+    """Reject soft-404 / HTML catch-all responses and verify structural signatures of sensitive artifacts."""
+    body_len = len(body)
+    if status_code == 403:
+        if baseline and baseline[0] == 403 and abs(body_len - baseline[1]) <= max(32, int(baseline[1] * 0.05)):
+            return False, "baseline-403"
+        return True, "403-restricted"
+    if status_code != 200:
+        return False, f"status-{status_code}"
+
+    body_sha = hashlib.sha256(body).hexdigest()
+    if baseline and baseline[0] == 200:
+        if body_sha == baseline[2] or (
+            baseline[1] >= 128 and body_len >= 128 and abs(body_len - baseline[1]) <= max(32, int(baseline[1] * 0.05))
+        ):
+            return False, "soft-404"
+
+    text = body.decode("utf-8", errors="ignore")
+    head = text.lstrip()[:512].lower()
+    if (
+        "text/html" in content_type.lower()
+        or head.startswith(("<!doctype html", "<html", "<!--"))
+        or "<html" in head[:256]
+    ):
+        return False, "html-catchall"
+
+    path_low = urllib.parse.urlparse(url).path.lower().lstrip("/")
+    if path_low.endswith(".git/head"):
+        ok = head.startswith("ref:") or bool(re.match(r"^[0-9a-f]{40}\s*$", text.strip()))
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(".git/config"):
+        low = text.lower()
+        ok = "[core]" in low or "[remote " in low or "[branch " in low
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if ".env" in path_low:
+        ok = bool(re.search(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", text, re.M))
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith(("swagger.json", "openapi.json")):
+        try:
+            obj = json.loads(text)
+            ok = isinstance(obj, dict) and any(k in obj for k in ("openapi", "swagger", "paths", "info"))
+        except Exception:
+            ok = False
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith("sitemap.xml"):
+        ok = "<urlset" in head or "<sitemapindex" in head
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    if path_low.endswith("robots.txt"):
+        low = text.lower()
+        ok = any(m in low for m in ("user-agent:", "disallow:", "allow:", "sitemap:"))
+        return (True, "confirmed") if ok else (False, "invalid-signature")
+    return (True, "confirmed") if text.strip() else (False, "empty")
+
+
 @dataclass
 class ReconConfig:
     target: str
@@ -575,6 +861,10 @@ class ReconConfig:
     trufflehog_verify: bool = False
     skip_cdn_services: bool = True
     skip_cdn_http: bool = False
+    enable_nmap: bool = False
+    headers: list[str] = field(default_factory=list)
+    skip_tools: set[str] = field(default_factory=set)
+    skip_stages: set[str] = field(default_factory=set)
     run_id: str = field(default_factory=lambda: datetime.now().strftime("%Y%m%d_%H%M%S"))
     excludes: list[str] = field(default_factory=list)
     dirs: dict[str, Path] = field(default_factory=dict)
@@ -638,6 +928,21 @@ class ReconConfig:
         if not self.excludes:
             return list(items)
         return [x for x in items if not self.is_excluded(x)]
+
+    def is_tool_skipped(self, tool: str, executable: str = "") -> bool:
+        if not self.skip_tools:
+            return False
+        t = tool.strip().lower()
+        exe = Path(executable).stem.lower() if executable else ""
+        for pat in self.skip_tools:
+            if (
+                t == pat
+                or t.startswith(pat + "-")
+                or t.startswith(pat + "_")
+                or (exe and (exe == pat or exe.startswith(pat + "-")))
+            ):
+                return True
+        return False
 
     def valid_target_host(self, host: str) -> bool:
         h = normalize_host(host)
@@ -783,13 +1088,17 @@ def run_cmd(
     if STOP_EVENT.is_set():
         return -1, ""
 
+    executable = cmd[0]
+    if cfg.is_tool_skipped(tool, executable):
+        logger.log(f"[SKIP] [{stage}/{tool}] pulado via --skip-tools")
+        return 0, ""
+
     if not cfg.force and ckpt.is_tool_done(stage, tool):
         logger.log(f"[SKIP] [{stage}/{tool}] checkpoint DONE")
         if output_file and output_file.exists():
             return 0, output_file.read_text(encoding="utf-8", errors="ignore")
         return 0, ""
 
-    executable = cmd[0]
     if not command_exists(executable) and not Path(executable).is_file():
         logger.log(f"[AUSENTE] [{stage}/{tool}] executavel nao encontrado: {executable}")
         ckpt.mark_tool(stage, tool, "FAILED", reason=f"not installed: {executable}")
@@ -876,6 +1185,29 @@ def run_cmd(
                         watch_file = Path(str(cmd[idx + 1]))
                         break
 
+        total_inputs = 0
+        if stdin_file is not None and stdin_file.is_file():
+            total_inputs = count_lines(stdin_file)
+        else:
+            for idx, tok in enumerate(cmd[:-1]):
+                if str(tok) in ("-l", "-list", "-i", "-iL", "--targets"):
+                    cand = Path(str(cmd[idx + 1]))
+                    if cand.is_file():
+                        total_inputs = count_lines(cand)
+                    break
+
+        one_to_one = tool in {"httpx", "httpx-sensitive-files", "js-httpx", "dnsx", "cdncheck", "tlsx", "subzy"}
+
+        def _fmt_progress(done_cnt: int, elapsed_s: float, label: str) -> str:
+            if one_to_one and total_inputs > 0 and 0 < done_cnt <= total_inputs:
+                pct = int(done_cnt * 100 / total_inputs)
+                rem = int((elapsed_s / done_cnt) * (total_inputs - done_cnt))
+                rm, rs = divmod(max(0, rem), 60)
+                return f"{done_cnt}/{total_inputs} ({pct}%) | ETA ~{rm}m{rs:02d}s | {label}"
+            if total_inputs > 0:
+                return f"{done_cnt} {label} ({total_inputs} alvos)"
+            return f"{done_cnt} {label}"
+
         while not (stdout_done and stderr_done):
             if STOP_EVENT.is_set():
                 interrupted = True
@@ -920,16 +1252,17 @@ def run_cmd(
             now_ts = time.monotonic()
             if now_ts - last_progress >= progress_interval:
                 last_progress = now_ts
-                mins, secs = divmod(int(now_ts - start_ts), 60)
+                elapsed_s = now_ts - start_ts
+                mins, secs = divmod(int(elapsed_s), 60)
                 elap = f"{mins}m{secs:02d}s"
                 if watch_file is not None and watch_file.is_file():
                     try:
                         wlines = watch_file.read_bytes().count(b"\n")
                     except OSError:
                         wlines = 0
-                    logger.log(f"[PROGRESS] [{stage}/{tool}] {elap} | {wlines} linhas em {watch_file.name}")
+                    logger.log(f"[PROGRESS] [{stage}/{tool}] {elap} | {_fmt_progress(wlines, elapsed_s, f'em {watch_file.name}')}")
                 elif stdout_lines:
-                    logger.log(f"[PROGRESS] [{stage}/{tool}] {elap} | {len(stdout_lines)} linhas capturadas")
+                    logger.log(f"[PROGRESS] [{stage}/{tool}] {elap} | {_fmt_progress(len(stdout_lines), elapsed_s, 'linhas capturadas')}")
                 else:
                     last_err = next((strip_ansi(l).strip() for l in reversed(stderr_lines) if strip_ansi(l).strip()), "")
                     if last_err:
@@ -951,10 +1284,15 @@ def run_cmd(
                 append_text(cfg.command_log, "[INTERRUPTED]\n")
                 logger.log(f"[INTERRUPT] [{stage}/{tool}] interrompido; checkpoint preservado.")
                 return -2, ""
+            partial_text = "\n".join(stdout_lines)
+            if output_file is not None and partial_text:
+                write_text(output_file, partial_text + "\n")
+                logger.log(f"[TIMEOUT] [{stage}/{tool}] excedeu {timeout}s ({len(stdout_lines)} linhas parciais preservadas em {output_file.name})")
+            else:
+                logger.log(f"[TIMEOUT] [{stage}/{tool}] excedeu {timeout}s")
             ckpt.mark_tool(stage, tool, "FAILED", reason=f"timeout={timeout}s")
-            append_text(cfg.command_log, f"[TIMEOUT={timeout}s]\n")
-            logger.log(f"[TIMEOUT] [{stage}/{tool}] excedeu {timeout}s")
-            return 124, ""
+            append_text(cfg.command_log, f"[TIMEOUT={timeout}s partial_lines={len(stdout_lines)}]\n")
+            return 124, partial_text
 
         rc = process.wait()
         stdout_text = "\n".join(stdout_lines)
@@ -1977,6 +2315,9 @@ def stage_01_subdomains(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
     def task_amass() -> None:
         if not command_exists("amass"):
             return
+        if cfg.is_tool_skipped("amass", "amass"):
+            logger.log("[SKIP] [01_subdomains/amass] pulado via --skip-tools")
+            return
         amass_out = out_dir / "amass.txt"
         amass_raw = out_dir / "amass-raw.txt"
         help_txt = ""
@@ -2200,6 +2541,11 @@ def stage_02_dns(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> N
     write_fresh_unique(subdomains, candidates_file)
     dns_jsonl = out_dir / "dnsx.jsonl"
 
+    wildcard_ips = detect_dns_wildcard(cfg.target)
+    if wildcard_ips:
+        write_fresh_unique(wildcard_ips, out_dir / "wildcard-ips.txt")
+        logger.log(f"[02_dns] Wildcard DNS detectado em *.{cfg.target}: {', '.join(sorted(wildcard_ips))}")
+
     run_cmd(
         cfg, ckpt, logger, stage, "dnsx",
         [
@@ -2218,6 +2564,7 @@ def stage_02_dns(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> N
     cname_hosts: set[str] = set()
     ipv4s: set[str] = set()
     records_by_type: dict[str, set[str]] = {t: set() for t in ("a", "aaaa", "cname", "mx", "ns", "txt", "soa", "srv", "caa")}
+    wildcard_filtered = 0
 
     if dns_jsonl.exists():
         for line in read_lines(dns_jsonl):
@@ -2226,6 +2573,18 @@ def stage_02_dns(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> N
             except json.JSONDecodeError:
                 continue
             host = normalize_host(str(rec.get("host", "")))
+            if wildcard_ips and host and host != cfg.target:
+                host_ips: set[str] = set()
+                for v in rec.get("a") or []:
+                    host_ips.update(ip.lower() for ip in IPV4_RE.findall(str(v)))
+                for v in rec.get("aaaa") or []:
+                    addr = str(v).strip().lower()
+                    if addr:
+                        host_ips.add(addr)
+                has_other_records = bool(rec.get("cname") or rec.get("mx") or rec.get("srv"))
+                if host_ips and host_ips.issubset(wildcard_ips) and not has_other_records:
+                    wildcard_filtered += 1
+                    continue
             if host and cfg.valid_target_host(host):
                 resolved_hosts.add(host)
             for typ in records_by_type:
@@ -2239,6 +2598,9 @@ def stage_02_dns(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> N
                                     ipv4s.add(ip)
                         elif typ == "cname" and host:
                             cname_hosts.add(host)
+
+    if wildcard_filtered > 0:
+        logger.log(f"[02_dns] Hosts wildcard descartados: {wildcard_filtered}")
 
     for typ, rows in records_by_type.items():
         if rows:
@@ -2561,12 +2923,15 @@ def stage_05_services(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger)
             save_unique(tls_domains, cfg.dirs["02_dns"] / "resolved-hosts.txt", cfg.dirs["diffs"] / "new-resolved.txt")
             logger.log(f"[05_services] Dominios extraidos de certificados TLS: {len(tls_domains)}")
 
-    # Nmap direcionado exclusivamente as portas confirmadas pelo naabu (nunca em IPs CDN/proxy)
+    # Nmap desativado por padrao (opt-in via --nmap; nunca em IPs CDN/proxy)
     open_hosts = read_lines(cfg.dirs["04_ports"] / "open-hosts.txt")
     if cfg.skip_cdn_services:
         open_hosts = [h for h in open_hosts if not is_blocked_proxy_target(h, cdn_ips, cdn_hosts)]
     unique_ports = read_lines(cfg.dirs["04_ports"] / "unique-ports.txt")
-    if cfg.profile != "fast" and command_exists("nmap") and open_hosts and unique_ports:
+    if not cfg.enable_nmap:
+        if open_hosts:
+            logger.log("[05_services] Nmap desativado por padrao (use --nmap para ativar).")
+    elif command_exists("nmap") and open_hosts and unique_ports:
         if len(open_hosts) <= 100:
             nmap_hosts = out_dir / "nmap-hosts.txt"
             write_fresh_unique(open_hosts, nmap_hosts)
@@ -2642,13 +3007,14 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
     rc_httpx, _ = run_cmd(
         cfg, ckpt, logger, stage, "httpx",
         [
-            httpx_bin, "-l", str(targets_file), "-json",
+            httpx_bin, "-l", str(targets_file), "-json", "-irh",
             "-sc", "-cl", "-ct", "-location", "-favicon", "-jarm", "-rt",
             "-title", "-server", "-td", "-cpe", "-wp", "-method", "-ws",
             "-ip", "-cname", "-asn", "-cdn", "-probe", "-tls-grab", "-hash", "sha256",
             "-timeout", "10", "-retries", "1",
             "-threads", str(cfg.threads), "-rl", str(cfg.rate_limit),
             "-no-color", "-duc", "-o", str(http_jsonl),
+            *cli_header_args(cfg.headers, "-H"),
         ],
         timeout=3600,
     )
@@ -2664,6 +3030,7 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
     non_cdn_ips: set[str] = set()
     newly_detected_cdn: set[str] = set()
     techs: set[str] = set()
+    audit_rows: set[str] = set()
 
     if http_jsonl.exists():
         for line in read_lines(http_jsonl):
@@ -2680,6 +3047,9 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
                 base = extract_base_url(url)
                 if base:
                     live_hosts.add(normalize_host(base))
+                for owasp, sev, fid, detail in audit_http_security_record(rec):
+                    clean_det = re.sub(r"[\t\r\n]+", " ", detail).strip()
+                    audit_rows.add(f"{owasp}\t{sev}\t{fid}\t{url}\t{clean_det}")
             hip = str(rec.get("host_ip") or "").strip()
             if hip and not cfg.is_excluded(hip):
                 cdn_name = str(rec.get("cdn_name") or "").strip()
@@ -2695,6 +3065,8 @@ def stage_06_http(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
     write_fresh_unique(urls_200, out_dir / "live-200.txt")
     write_fresh_unique(live_hosts, out_dir / "live-hosts.txt")
     write_fresh_unique(techs, cfg.dirs["07_technologies"] / "httpx-technologies.txt")
+    write_fresh_unique(audit_rows, out_dir / "security-headers-audit.tsv")
+    logger.log(f"[06_http] Auditoria passiva OWASP (headers/CORS/cookies/TLS): {len(audit_rows)} achados")
     if newly_detected_cdn:
         save_unique(newly_detected_cdn, cfg.dirs["03_ips"] / "cdn-ips.tsv")
     if non_cdn_ips and not (cfg.dirs["03_ips"] / "cdncheck.jsonl").exists() and not (cfg.dirs["03_ips"] / "non-cdn-ips.txt").exists():
@@ -2812,6 +3184,7 @@ def stage_08_urls(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> 
                 "-c", "10", "-p", "4", "-rl", str(cfg.rate_limit),
                 "-timeout", "10", "-retry", "1", "-j", "-silent", "-duc",
                 "-o", str(k_jsonl),
+                *cli_header_args(cfg.headers, "-H"),
             ],
             timeout=3600,
         )
@@ -3013,6 +3386,35 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
             if u.startswith(("http://", "https://")) and not cfg.is_excluded(u):
                 js_candidates.add(u)
 
+    # Extracao direta de <script src="..."> nas paginas vivas (complementa subjs/katana)
+    live_pages = read_lines(live_urls_file)[:100]
+    if live_pages and not STOP_EVENT.is_set():
+        script_src_re = re.compile(r"""<script[^>]+src=["']([^"']+)["']""", re.I)
+
+        def _extract_page_js(page_url: str) -> list[str]:
+            if STOP_EVENT.is_set():
+                return []
+            st, ct, body = http_fetch_bytes(page_url, max_bytes=524_288, timeout=10, extra_headers=cfg.headers)
+            if st != 200 or not body:
+                return []
+            if ct and "html" not in ct.lower() and b"<script" not in body.lower():
+                return []
+            html = body.decode("utf-8", errors="ignore")
+            found: list[str] = []
+            for src in script_src_re.findall(html):
+                full = urllib.parse.urljoin(page_url, src.strip())
+                if full.startswith(("http://", "https://")) and not cfg.is_excluded(full):
+                    found.append(full)
+            return found
+
+        before_cnt = len(js_candidates)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, max(2, cfg.jobs * 2))) as pool:
+            for items in pool.map(_extract_page_js, live_pages):
+                js_candidates.update(items)
+        added_html_js = len(js_candidates) - before_cnt
+        if added_html_js > 0:
+            logger.log(f"[09_js] URLs JS extraidas de <script src> em paginas vivas: {added_html_js}")
+
     cand_file = out_dir / "js-candidates.txt"
     write_fresh_unique(js_candidates, cand_file)
     if not js_candidates:
@@ -3030,6 +3432,7 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
                 httpx_bin, "-l", str(cand_file), "-mc", "200", "-silent",
                 "-timeout", "10", "-retries", "1", "-threads", str(cfg.threads),
                 "-rl", str(cfg.rate_limit), "-no-color", "-duc", "-o", str(raw_live),
+                *cli_header_args(cfg.headers, "-H"),
             ],
             timeout=1800,
         )
@@ -3040,7 +3443,7 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
     save_unique(live_js, live_js_file, cfg.dirs["diffs"] / "new-js.txt")
     logger.log(f"[09_js] URLs JS ativas: {len(live_js)} (baixando ate {cfg.max_js_files})")
 
-    # Download paralelo controlado com manifesto (arquivo -> URL original)
+    # Download paralelo controlado com SSL permissivo, filtro anti-HTML e recuperacao de sourceMappingURL
     js_files_dir.mkdir(parents=True, exist_ok=True)
     manifest_file = js_files_dir / "manifest.tsv"
     existing_manifest: dict[str, str] = {}
@@ -3050,7 +3453,9 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
             if len(parts) == 2:
                 existing_manifest[parts[0]] = parts[1]
 
-    def _fetch_one(url: str) -> Optional[tuple[str, str]]:
+    smap_re = re.compile(r"(?://[#@]|/\*[#@])\s*sourceMappingURL=([^\s*]+)")
+
+    def _fetch_one(url: str) -> Optional[tuple[str, str, list[str]]]:
         if STOP_EVENT.is_set():
             return None
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
@@ -3058,27 +3463,49 @@ def stage_09_js(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) -> No
         fname = f"{digest}{ext}"
         dest = js_files_dir / fname
         if dest.exists() and dest.stat().st_size > 0:
-            return fname, url
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = resp.read(cfg.max_js_bytes + 1)
-                if not data or len(data) > cfg.max_js_bytes:
-                    return None
-                dest.write_bytes(data)
-            return fname, url
-        except Exception:
+            return fname, url, []
+        status, ct, data = http_fetch_bytes(url, max_bytes=cfg.max_js_bytes + 1, timeout=15, extra_headers=cfg.headers)
+        if status != 200 or not data or len(data) > cfg.max_js_bytes:
             return None
+        prefix = data.lstrip()[:128].lower()
+        if "text/html" in ct.lower() or prefix.startswith((b"<!doctype html", b"<html")):
+            return None
+        dest.write_bytes(data)
+        discovered_maps: list[str] = []
+        if ext == ".js":
+            tail = data[-4096:].decode("utf-8", errors="ignore")
+            for ref in smap_re.findall(tail):
+                ref = ref.strip()
+                if not ref or ref.lower().startswith("data:"):
+                    continue
+                map_url = urllib.parse.urljoin(url, ref)
+                if map_url.startswith(("http://", "https://")) and not cfg.is_excluded(map_url):
+                    discovered_maps.append(map_url)
+        return fname, url, discovered_maps
 
     to_fetch = live_js[: cfg.max_js_files]
     fetched_ok = 0
+    discovered_map_urls: set[str] = set()
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, max(2, cfg.jobs * 2))) as pool:
         for idx, res in enumerate(pool.map(_fetch_one, to_fetch), start=1):
             if res:
                 existing_manifest[res[0]] = res[1]
+                discovered_map_urls.update(res[2])
                 fetched_ok += 1
             if idx % 25 == 0 or idx == len(to_fetch):
                 logger.log(f"[PROGRESS] [09_js/download] {idx}/{len(to_fetch)} verificados ({fetched_ok} salvos)")
+
+    remaining_budget = max(0, cfg.max_js_files - len(existing_manifest))
+    new_maps = sorted(u for u in discovered_map_urls if u not in existing_manifest.values())[:remaining_budget]
+    if new_maps and not STOP_EVENT.is_set():
+        maps_ok = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, max(2, cfg.jobs * 2))) as pool:
+            for res in pool.map(_fetch_one, new_maps):
+                if res:
+                    existing_manifest[res[0]] = res[1]
+                    maps_ok += 1
+        if maps_ok > 0:
+            logger.log(f"[09_js] Source maps (.js.map) recuperados via sourceMappingURL: {maps_ok}")
 
     write_text(
         manifest_file,
@@ -3162,9 +3589,18 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         ckpt.mark_stage(stage, "DONE")
         return
 
-    # 1. Gitleaks (dir v8.19+ ou fallback detect --no-git)
     gl_out = out_dir / "gitleaks.json"
-    if local_js and command_exists("gitleaks"):
+    ds_out = out_dir / "detect-secrets.json"
+    kf_out = out_dir / "kingfisher.jsonl"
+    gg_out = out_dir / "ggshield.json"
+    th_out = out_dir / "trufflehog.jsonl"
+    sf_out = out_dir / "secretfinder.txt"
+    mantra_out = out_dir / "mantra.txt"
+    jsl_sec_out = out_dir / "jsluice-secrets.jsonl"
+
+    def task_gitleaks() -> None:
+        if not (local_js and command_exists("gitleaks")):
+            return
         probe = subprocess.run(["gitleaks", "dir", "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if probe.returncode == 0:
             gl_cmd = [
@@ -3180,26 +3616,26 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
             ]
         run_cmd(cfg, ckpt, logger, stage, "gitleaks", gl_cmd, timeout=1800, accept_nonzero=True)
 
-    # 2. detect-secrets (Yelp - scan --all-files)
-    ds_out = out_dir / "detect-secrets.json"
-    if local_js and command_exists("detect-secrets"):
+    def task_detect_secrets() -> None:
+        if not (local_js and command_exists("detect-secrets")):
+            return
         run_cmd(
             cfg, ckpt, logger, stage, "detect-secrets",
             ["detect-secrets", "scan", "--all-files", str(js_files_dir)],
             output_file=ds_out, timeout=1800, accept_nonzero=True,
         )
 
-    # 3. Kingfisher (MongoDB secret scanner)
-    kf_out = out_dir / "kingfisher.jsonl"
-    if local_js and command_exists("kingfisher"):
+    def task_kingfisher() -> None:
+        if not (local_js and command_exists("kingfisher")):
+            return
         kf_cmd = ["kingfisher", "scan", str(js_files_dir), "--format", "jsonl", "--no-update-check"]
         if not cfg.kingfisher_validate:
             kf_cmd.append("--no-validate")
         run_cmd(cfg, ckpt, logger, stage, "kingfisher", kf_cmd, output_file=kf_out, timeout=1800, accept_nonzero=True)
 
-    # 4. GitGuardian CLI (ggshield)
-    gg_out = out_dir / "ggshield.json"
-    if local_js and command_exists("ggshield"):
+    def task_ggshield() -> None:
+        if not (local_js and command_exists("ggshield")):
+            return
         has_auth = bool(os.environ.get("GITGUARDIAN_API_KEY"))
         if not has_auth:
             auth_check = subprocess.run(["ggshield", "auth", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3213,28 +3649,30 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         else:
             logger.log("[SKIP] [10_secrets/ggshield] GITGUARDIAN_API_KEY ausente e sessao nao autenticada.")
 
-    # 5. TruffleHog (filesystem)
-    th_out = out_dir / "trufflehog.jsonl"
-    if local_js and command_exists("trufflehog"):
+    def task_trufflehog() -> None:
+        if not (local_js and command_exists("trufflehog")):
+            return
         th_cmd = ["trufflehog", "filesystem", str(js_files_dir), "--json"]
         if not cfg.trufflehog_verify:
             th_cmd.append("--no-verification")
         run_cmd(cfg, ckpt, logger, stage, "trufflehog", th_cmd, output_file=th_out, timeout=1800, accept_nonzero=True)
 
-    # 6. SecretFinder (arquivos JS locais com -o cli)
-    sf_out = out_dir / "secretfinder.txt"
-    sf_cmd: list[str] = []
-    if command_exists("SecretFinder"):
-        sf_cmd = ["SecretFinder"]
-    elif command_exists("secretfinder"):
-        sf_cmd = ["secretfinder"]
-    else:
-        for cand in (SCRIPT_DIR / "SecretFinder.py", SCRIPT_DIR / "SecretFinder" / "SecretFinder.py"):
-            if cand.is_file():
-                sf_cmd = [find_repo_python("SecretFinder"), str(cand)]
-                break
-    if local_js and sf_cmd:
-        if not cfg.force and ckpt.is_tool_done(stage, "secretfinder"):
+    def task_secretfinder() -> None:
+        sf_cmd: list[str] = []
+        if command_exists("SecretFinder"):
+            sf_cmd = ["SecretFinder"]
+        elif command_exists("secretfinder"):
+            sf_cmd = ["secretfinder"]
+        else:
+            for cand in (SCRIPT_DIR / "SecretFinder.py", SCRIPT_DIR / "SecretFinder" / "SecretFinder.py"):
+                if cand.is_file():
+                    sf_cmd = [find_repo_python("SecretFinder"), str(cand)]
+                    break
+        if not (local_js and sf_cmd):
+            return
+        if cfg.is_tool_skipped("secretfinder", "SecretFinder"):
+            logger.log("[SKIP] [10_secrets/secretfinder] pulado via --skip-tools")
+        elif not cfg.force and ckpt.is_tool_done(stage, "secretfinder"):
             logger.log("[SKIP] [10_secrets/secretfinder] checkpoint DONE")
         else:
             ckpt.mark_tool(stage, "secretfinder", "RUNNING")
@@ -3260,10 +3698,10 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
             ckpt.mark_tool(stage, "secretfinder", "DONE", output=sf_out)
             logger.log(f"[DONE] [10_secrets/secretfinder] ({len(sf_findings)} linhas)")
 
-    # 7. Mantra (Go scanner sobre lista de URLs JS via stdin)
-    mantra_out = out_dir / "mantra.txt"
-    if command_exists("mantra") and js_urls_file.exists() and count_lines(js_urls_file) > 0:
-        _, out = run_cmd(
+    def task_mantra() -> None:
+        if not (command_exists("mantra") and js_urls_file.exists() and count_lines(js_urls_file) > 0):
+            return
+        run_cmd(
             cfg, ckpt, logger, stage, "mantra",
             ["mantra"],
             output_file=mantra_out, stdin_file=js_urls_file, timeout=1800, accept_nonzero=True,
@@ -3272,9 +3710,9 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
             cleaned = [l for l in read_lines(mantra_out) if not l.startswith("[INF]")]
             write_text(mantra_out, "\n".join(cleaned) + ("\n" if cleaned else ""))
 
-    # 8. jsluice secrets (BishopFox AST)
-    jsl_sec_out = out_dir / "jsluice-secrets.jsonl"
-    if local_js and command_exists("jsluice"):
+    def task_jsluice_secrets() -> None:
+        if not (local_js and command_exists("jsluice")):
+            return
         sec_lines: list[str] = []
         batch_size = 50
         for idx in range(0, len(local_js), batch_size):
@@ -3290,6 +3728,137 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
                 sec_lines.extend(out.splitlines())
         if sec_lines:
             write_text(jsl_sec_out, "\n".join(sec_lines) + "\n")
+
+    run_tasks_parallel(
+        cfg,
+        [
+            task_gitleaks,
+            task_detect_secrets,
+            task_kingfisher,
+            task_ggshield,
+            task_trufflehog,
+            task_secretfinder,
+            task_mantra,
+            task_jsluice_secrets,
+        ],
+    )
+    if STOP_EVENT.is_set():
+        return
+
+    # Consolidacao deduplicada traduzindo hashes locais para URL original via manifest.tsv
+    manifest_map: dict[str, str] = {}
+    manifest_path = js_files_dir / "manifest.tsv"
+    if manifest_path.exists():
+        for line in read_lines(manifest_path):
+            parts = line.split("\t", 1)
+            if len(parts) == 2:
+                manifest_map[parts[0].strip()] = parts[1].strip()
+
+    def _clean_cell(val: str, limit: int = 160) -> str:
+        return re.sub(r"[\t\r\n]+", " ", strip_ansi(str(val or "")).strip())[:limit]
+
+    def _resolve_origin(raw_path: str) -> tuple[str, str]:
+        p = str(raw_path or "").strip()
+        if not p:
+            return "-", "-"
+        base_name = Path(p).name
+        return manifest_map.get(base_name, p), base_name
+
+    consolidated: set[str] = set()
+
+    if gl_out.exists():
+        try:
+            gl_data = json.loads(gl_out.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(gl_data, list):
+                for item in gl_data:
+                    if not isinstance(item, dict):
+                        continue
+                    origin, fname = _resolve_origin(item.get("File", ""))
+                    rule = _clean_cell(item.get("RuleID") or item.get("Description") or "gitleaks", 80)
+                    detail = _clean_cell(item.get("Match") or item.get("Secret") or "")
+                    consolidated.add(f"gitleaks\t{rule}\t{origin}\t{fname}\t{detail}")
+        except Exception:
+            pass
+
+    if ds_out.exists():
+        try:
+            ds_data = json.loads(ds_out.read_text(encoding="utf-8", errors="ignore"))
+            for fpath, entries in (ds_data.get("results") or {}).items():
+                if not isinstance(entries, list):
+                    continue
+                origin, fname = _resolve_origin(fpath)
+                for e in entries:
+                    if not isinstance(e, dict):
+                        continue
+                    rule = _clean_cell(e.get("type") or "detect-secrets", 80)
+                    detail = _clean_cell(f"line={e.get('line_number', '?')} hash={str(e.get('hashed_secret', ''))[:16]}")
+                    consolidated.add(f"detect-secrets\t{rule}\t{origin}\t{fname}\t{detail}")
+        except Exception:
+            pass
+
+    if kf_out.exists():
+        for line in read_lines(kf_out):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rule = _clean_cell(rec.get("rule_id") or rec.get("rule") or rec.get("name") or "kingfisher", 80)
+            origin, fname = _resolve_origin(rec.get("path") or rec.get("file") or "")
+            detail = _clean_cell(rec.get("match") or rec.get("snippet") or "")
+            consolidated.add(f"kingfisher\t{rule}\t{origin}\t{fname}\t{detail}")
+
+    if gg_out.exists():
+        try:
+            gg_data = json.loads(gg_out.read_text(encoding="utf-8", errors="ignore"))
+            for ent in gg_data.get("entities_with_incidents") or []:
+                origin, fname = _resolve_origin(ent.get("filename") or "")
+                for inc in ent.get("incidents") or []:
+                    rule = _clean_cell(inc.get("type") or "ggshield", 80)
+                    detail = _clean_cell(inc.get("validity") or inc.get("policy") or "")
+                    consolidated.add(f"ggshield\t{rule}\t{origin}\t{fname}\t{detail}")
+        except Exception:
+            pass
+
+    if th_out.exists():
+        for line in read_lines(th_out):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rule = _clean_cell(rec.get("DetectorName") or "trufflehog", 80)
+            fs_meta = ((rec.get("SourceMetadata") or {}).get("Data") or {}).get("Filesystem") or {}
+            origin, fname = _resolve_origin(fs_meta.get("file") or "")
+            detail = _clean_cell(rec.get("Raw") or rec.get("Redacted") or "")
+            consolidated.add(f"trufflehog\t{rule}\t{origin}\t{fname}\t{detail}")
+
+    if sf_out.exists():
+        cur_file = "-"
+        for line in read_lines(sf_out):
+            if line.startswith("=== ") and line.endswith(" ==="):
+                cur_file = line[4:-4].strip()
+                continue
+            origin, fname = _resolve_origin(cur_file)
+            consolidated.add(f"secretfinder\tpattern\t{origin}\t{fname}\t{_clean_cell(line)}")
+
+    if mantra_out.exists():
+        for line in read_lines(mantra_out):
+            urls_in_line = URL_RE.findall(line)
+            origin = urls_in_line[0] if urls_in_line else "-"
+            consolidated.add(f"mantra\tsecret\t{origin}\t-\t{_clean_cell(line)}")
+
+    if jsl_sec_out.exists():
+        for line in read_lines(jsl_sec_out):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rule = _clean_cell(rec.get("kind") or "jsluice", 80)
+            origin, fname = _resolve_origin(rec.get("filename") or "")
+            detail = _clean_cell(json.dumps(rec.get("data"), ensure_ascii=False) if rec.get("data") is not None else "")
+            consolidated.add(f"jsluice\t{rule}\t{origin}\t{fname}\t{detail}")
+
+    consolidated_path = out_dir / "secrets-consolidated.tsv"
+    write_fresh_unique(consolidated, consolidated_path)
 
     # Resumo estruturado em Markdown com contagem nativa em Python
     def _count_gitleaks(p: Path) -> int:
@@ -3336,6 +3905,7 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         "",
         f"- Gerado em: `{now_str()}`",
         f"- Arquivos JS analisados localmente: `{len(local_js)}`",
+        f"- Findings consolidados (deduplicados + URL original): `{len(consolidated)}` (`{consolidated_path.name}`)",
         f"- Mapa arquivo -> URL: `{js_files_dir / 'manifest.tsv'}`",
         "",
         "| Scanner | Findings / Linhas | Arquivo |",
@@ -3344,7 +3914,7 @@ def stage_10_secrets(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
     for name, cnt, fname in summary_rows:
         md.append(f"| {name} | {cnt} | `{fname}` |")
     write_text(out_dir / "SECRETS_SUMMARY.md", "\n".join(md) + "\n")
-    logger.log(f"[10_secrets] Resumo salvo em: {out_dir / 'SECRETS_SUMMARY.md'}")
+    logger.log(f"[10_secrets] Consolidados: {len(consolidated)} | Resumo: {out_dir / 'SECRETS_SUMMARY.md'}")
     ckpt.mark_stage(stage, "DONE")
 
 
@@ -3398,6 +3968,18 @@ def stage_11_endpoints(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger
             param_names.add(name)
     param_names.update(read_lines(cfg.dirs["09_js"] / "xnlinkfinder-params.txt"))
     write_fresh_unique(param_names, out_dir / "param-names.txt")
+
+    owasp_cands = classify_owasp_candidates(urls, endpoints)
+    write_fresh_unique(owasp_cands["a01_idor"], out_dir / "owasp-a01-idor-access.txt")
+    write_fresh_unique(owasp_cands["a01_redirect"], out_dir / "owasp-a01-open-redirect.txt")
+    write_fresh_unique(owasp_cands["a03_injection"], out_dir / "owasp-a03-injection-params.txt")
+    write_fresh_unique(owasp_cands["a07_auth"], out_dir / "owasp-a07-auth-endpoints.txt")
+    write_fresh_unique(owasp_cands["a10_ssrf"], out_dir / "owasp-a10-ssrf-candidates.txt")
+    logger.log(
+        f"[11_endpoints] Candidatos OWASP -> A01-IDOR: {len(owasp_cands['a01_idor'])} | "
+        f"A01-Redirect: {len(owasp_cands['a01_redirect'])} | A03-Injection: {len(owasp_cands['a03_injection'])} | "
+        f"A07-Auth: {len(owasp_cands['a07_auth'])} | A10-SSRF: {len(owasp_cands['a10_ssrf'])}"
+    )
 
     if cfg.profile != "fast" and command_exists("arjun"):
         targets = read_lines(api_bases_file) or read_lines(cfg.dirs["06_http"] / "live-urls.txt")
@@ -3460,23 +4042,65 @@ def stage_12_files_dirs(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
                 httpx_bin, "-l", str(probe_in), "-mc", "200,403", "-json", "-sc", "-cl", "-ct",
                 "-timeout", "8", "-retries", "1", "-threads", str(cfg.threads),
                 "-rl", str(cfg.rate_limit), "-no-color", "-duc", "-o", str(probe_jsonl),
+                *cli_header_args(cfg.headers, "-H"),
             ],
             timeout=1800,
         )
         exposed: list[str] = []
+        rejected = 0
+        cand_hits: list[tuple[str, int, int]] = []
         if probe_jsonl.exists():
             for line in read_lines(probe_jsonl):
                 try:
                     rec = json.loads(line)
-                    sc = rec.get("status_code")
-                    cl = rec.get("content_length", 0)
-                    u = rec.get("url", "")
-                    if u:
-                        exposed.append(f"[{sc}] ({cl}B) {u}")
-                except json.JSONDecodeError:
+                    sc = int(rec.get("status_code") or 0)
+                    cl = int(rec.get("content_length") or 0)
+                    u = str(rec.get("url") or "").strip()
+                    if u and sc in (200, 403):
+                        cand_hits.append((u, sc, cl))
+                except (json.JSONDecodeError, ValueError, TypeError):
                     continue
+
+        if cand_hits and not STOP_EVENT.is_set():
+            hit_bases = sorted({b for u, _, _ in cand_hits if (b := extract_base_url(u))})
+            baselines: dict[str, tuple[int, int, str]] = {}
+
+            def _probe_baseline(base_url: str) -> tuple[str, Optional[tuple[int, int, str]]]:
+                probe_u = f"{base_url}/__rb_nonexistent_{secrets.token_hex(6)}__"
+                bst, _, bbody = http_fetch_bytes(probe_u, max_bytes=16384, timeout=8, extra_headers=cfg.headers)
+                if bst > 0:
+                    return base_url, (bst, len(bbody), hashlib.sha256(bbody).hexdigest())
+                return base_url, None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(2, cfg.jobs * 2))) as pool:
+                for b_url, b_info in pool.map(_probe_baseline, hit_bases):
+                    if b_info:
+                        baselines[b_url] = b_info
+
+            def _verify_hit(item: tuple[str, int, int]) -> tuple[bool, str]:
+                u, sc, cl = item
+                st, ct, body = http_fetch_bytes(u, max_bytes=16384, timeout=8, extra_headers=cfg.headers)
+                if st == 0:
+                    return False, ""
+                b_url = extract_base_url(u) or ""
+                ok, reason = validate_sensitive_response(u, st, ct, body, baselines.get(b_url))
+                if not ok:
+                    return False, ""
+                tag = "200 CONFIRMED" if st == 200 else str(st)
+                return True, f"[{tag}] ({len(body) or cl}B) {u}"
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(2, cfg.jobs * 2))) as pool:
+                for ok, formatted in pool.map(_verify_hit, cand_hits):
+                    if ok and formatted:
+                        exposed.append(formatted)
+                    else:
+                        rejected += 1
+
         write_fresh_unique(exposed, out_dir / "sensitive-live.txt")
-        logger.log(f"[12_files_dirs] Arquivos sensiveis respondendo (200/403): {len(exposed)}")
+        logger.log(
+            f"[12_files_dirs] Arquivos sensiveis confirmados: {len(exposed)} "
+            f"(descartados por soft-404/assinatura: {rejected})"
+        )
 
     # Descoberta focada de rotas (1 motor eficiente com auto-calibracao -ac; sem 4x redundancia)
     wordlists = resolve_wordlists(cfg)
@@ -3499,6 +4123,7 @@ def stage_12_files_dirs(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logge
                         "-mc", "200,201,204,301,302,401,403,405",
                         "-t", str(min(cfg.threads, 30)), "-rate", str(cfg.rate_limit),
                         "-s", "-of", "json", "-o", str(out_dir / f"ffuf-{slug}.json"),
+                        *cli_header_args(cfg.headers, "-H"),
                     ],
                     timeout=1800,
                 )
@@ -3558,12 +4183,13 @@ def stage_13_vulnerabilities(cfg: ReconConfig, ckpt: CheckpointManager, logger: 
             cfg, ckpt, logger, stage, "nuclei-focused",
             [
                 "nuclei", "-l", str(live_urls_file),
-                "-tags", "exposure,misconfig,panel,takeover,token,default-login,cve,config,backup",
+                "-tags", "exposure,misconfig,panel,takeover,token,default-login,cve,config,backup,cors,ssl,headers,ssrf,redirect,lfi,sqli,xss,xxe,ssti,idor,auth-bypass",
                 "-etags", "dos,fuzz",
                 "-s", "info,low,medium,high,critical,unknown",
                 "-rl", str(cfg.nuclei_rl), "-c", str(cfg.nuclei_conc), "-bs", "10",
                 "-timeout", "10", "-retries", "1", "-stats", "-si", "15", "-duc",
                 "-jsonl", "-o", str(nuc_focused), "-elog", str(nuc_err), "-no-color",
+                *cli_header_args(cfg.headers, "-H"),
             ],
             timeout=7200,
         )
@@ -3578,6 +4204,7 @@ def stage_13_vulnerabilities(cfg: ReconConfig, ckpt: CheckpointManager, logger: 
                     "-rl", str(cfg.nuclei_rl), "-c", str(cfg.nuclei_conc), "-bs", "10",
                     "-timeout", "10", "-retries", "1", "-stats", "-si", "15", "-duc",
                     "-jsonl", "-o", str(nuc_deep), "-elog", str(nuc_err), "-no-color",
+                    *cli_header_args(cfg.headers, "-H"),
                 ],
                 timeout=10800,
             )
@@ -3666,12 +4293,19 @@ def stage_14_reports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         ("URLs HTTP vivas", d["06_http"] / "live-urls.txt"),
         ("URLs HTTP 200", d["06_http"] / "live-200.txt"),
         ("Ativos prioritarios", d["06_http"] / "urgent-priorities.txt"),
+        ("Auditoria passiva headers/CORS/TLS", d["06_http"] / "security-headers-audit.tsv"),
         ("URLs coletadas (total)", d["08_urls"] / "all-urls.txt"),
         ("URLs unicas (uro)", d["08_urls"] / "all-urls-unique.txt"),
         ("URLs com parametros", d["08_urls"] / "params-urls.txt"),
         ("Arquivos JS ativos", d["09_js"] / "js-urls-live.txt"),
+        ("Secrets consolidados (unicos)", d["10_secrets"] / "secrets-consolidated.tsv"),
         ("Endpoints extraidos", d["11_endpoints"] / "endpoints.txt"),
         ("API bases", d["11_endpoints"] / "api-bases.txt"),
+        ("Candidatos OWASP A01 (IDOR/Acesso)", d["11_endpoints"] / "owasp-a01-idor-access.txt"),
+        ("Candidatos OWASP A01 (Open Redirect)", d["11_endpoints"] / "owasp-a01-open-redirect.txt"),
+        ("Candidatos OWASP A03 (Injection)", d["11_endpoints"] / "owasp-a03-injection-params.txt"),
+        ("Superficie OWASP A07 (Auth)", d["11_endpoints"] / "owasp-a07-auth-endpoints.txt"),
+        ("Candidatos OWASP A10 (SSRF)", d["11_endpoints"] / "owasp-a10-ssrf-candidates.txt"),
         ("Arquivos sensiveis (200/403)", d["12_files_dirs"] / "sensitive-live.txt"),
         ("Nuclei findings", d["13_vulnerabilities"] / "nuclei-findings.tsv"),
         ("Subzy findings", d["13_vulnerabilities"] / "subzy.txt"),
@@ -3707,6 +4341,27 @@ def stage_14_reports(cfg: ReconConfig, ckpt: CheckpointManager, logger: Logger) 
         "| Critical | High | Medium | Low | Info | Unknown |",
         "|---:|---:|---:|---:|---:|---:|",
         f"| {sev_counts['critical']} | {sev_counts['high']} | {sev_counts['medium']} | {sev_counts['low']} | {sev_counts['info']} | {sev_counts['unknown']} |",
+        "",
+    ])
+
+    owasp_audit_counts: dict[str, int] = {"A01": 0, "A02": 0, "A05": 0, "A07": 0}
+    for row in read_lines(d["06_http"] / "security-headers-audit.tsv"):
+        cat = row.split("\t", 1)[0].strip().upper()
+        if cat in owasp_audit_counts:
+            owasp_audit_counts[cat] += 1
+
+    lines.extend([
+        "## Resumo OWASP (Passivo + Triagem)",
+        "",
+        "| Categoria | Achados Passivos / Evidencias | Candidatos para Revisao |",
+        "|---|---:|---:|",
+        f"| **A01 — Broken Access Control** | {owasp_audit_counts['A01']} (`security-headers-audit.tsv`) | {count_lines(d['11_endpoints'] / 'owasp-a01-idor-access.txt') + count_lines(d['11_endpoints'] / 'owasp-a01-open-redirect.txt')} (IDOR/Redirect) |",
+        f"| **A02 — Cryptographic Failures** | {owasp_audit_counts['A02']} (TLS/HSTS/Cookies) + {count_lines(d['10_secrets'] / 'secrets-consolidated.tsv')} (Secrets) | {count_lines(d['12_files_dirs'] / 'sensitive-live.txt')} (Arquivos sensiveis) |",
+        f"| **A03 — Injection** | {count_lines(d['13_vulnerabilities'] / 'dalfox.txt')} (Dalfox) | {count_lines(d['11_endpoints'] / 'owasp-a03-injection-params.txt')} (`owasp-a03-injection-params.txt`) |",
+        f"| **A05 — Security Misconfiguration** | {owasp_audit_counts['A05']} (Headers/CORS) + {count_lines(d['13_vulnerabilities'] / 'nuclei-findings.tsv')} (Nuclei) + {count_lines(d['13_vulnerabilities'] / 'subzy.txt')} (Subzy) | {count_lines(d['12_files_dirs'] / 'sensitive-live.txt')} (Exposicoes) |",
+        f"| **A06 — Outdated Components** | {count_lines(d['07_technologies'] / 'httpx-technologies.txt')} (Tecnologias) | {count_lines(d['13_vulnerabilities'] / 'nuclei-findings.tsv')} (Nuclei/CVEs) |",
+        f"| **A07 — Auth Failures** | {owasp_audit_counts['A07']} (Cookies) | {count_lines(d['11_endpoints'] / 'owasp-a07-auth-endpoints.txt')} (`owasp-a07-auth-endpoints.txt`) |",
+        f"| **A10 — SSRF** | — | {count_lines(d['11_endpoints'] / 'owasp-a10-ssrf-candidates.txt')} (`owasp-a10-ssrf-candidates.txt`) |",
         "",
         f"## Novos Ativos Nesta Execucao (Run `{cfg.run_id}`)",
         "",
@@ -3821,6 +4476,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
   python3 reconbot.py exemplo.com --reset-failed --skip-install   # retoma reexecutando so o que falhou
   python3 reconbot.py exemplo.com --status                        # mostra progresso do checkpoint
   python3 reconbot.py exemplo.com --skip-cdn-http --skip-install  # ignora Cloudflare/CDNs tambem no HTTP
+  python3 reconbot.py exemplo.com --skip-tools nmap,ffuf --skip-install  # pula ferramentas especificas
+  python3 reconbot.py exemplo.com --nmap --skip-install           # ativa Nmap (desativado por padrao)
+  python3 reconbot.py exemplo.com -H "Authorization: Bearer ..." --cookie "sid=..." --skip-install
 
 Etapas (e aliases para --only / --start):
   01_subdomains (subdomains, subs)     08_urls (urls, katana, gau, uro)
@@ -3870,6 +4528,11 @@ Variaveis de ambiente opcionais:
     p.add_argument("--trufflehog-verify", action="store_true", help="Habilita verificacao ativa de chaves no TruffleHog")
     p.add_argument("--include-cdn", action="store_true", help="Inclui IPs de Cloudflare/CDNs/proxies no scan de portas e servicos (padrao: ignorados)")
     p.add_argument("--skip-cdn-http", action="store_true", help="Pula tambem o probing HTTP (06_http) em hosts atras de Cloudflare/CDNs/proxies")
+    p.add_argument("--nmap", "--enable-nmap", dest="enable_nmap", action="store_true", help="Ativa service fingerprinting com Nmap na etapa 05_services (desativado por padrao)")
+    p.add_argument("-H", "--header", action="append", default=[], help="Header HTTP customizado (repetivel, ex: -H 'Authorization: Bearer ...')")
+    p.add_argument("--cookie", help="Cookie HTTP para testes autenticados (equivalente a -H 'Cookie: ...')")
+    p.add_argument("--skip-tools", action="append", default=[], help="Ferramentas a pular (virgula ou repetido, ex: --skip-tools nmap,ffuf)")
+    p.add_argument("--skip-stages", action="append", default=[], help="Etapas a pular por nome ou alias (ex: --skip-stages ports,services)")
     return p
 
 
@@ -3925,6 +4588,30 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"[ERRO] Etapa desconhecida para --start: {args.start_stage}\nValidas: {valid}", file=sys.stderr)
         return 2
 
+    skip_tools: set[str] = set()
+    for raw_item in args.skip_tools:
+        for tok in raw_item.split(","):
+            tok = tok.strip().lower()
+            if tok:
+                skip_tools.add(tok)
+
+    skip_stages: set[str] = set()
+    for raw_item in args.skip_stages:
+        for tok in raw_item.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            resolved = resolve_stage_name(tok)
+            if not resolved:
+                valid = ", ".join(s for s, _ in STAGE_LIST)
+                print(f"[ERRO] Etapa desconhecida para --skip-stages: {tok}\nValidas: {valid}", file=sys.stderr)
+                return 2
+            skip_stages.add(resolved)
+
+    custom_headers = [h.strip() for h in args.header if h.strip()]
+    if args.cookie and args.cookie.strip():
+        custom_headers.append(f"Cookie: {args.cookie.strip()}")
+
     out_dir = args.output_dir or (SCRIPT_DIR / "recon_results" / safe_name(target))
     cfg = ReconConfig(
         target=target,
@@ -3953,6 +4640,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         trufflehog_verify=args.trufflehog_verify,
         skip_cdn_services=not args.include_cdn,
         skip_cdn_http=args.skip_cdn_http,
+        enable_nmap=args.enable_nmap,
+        headers=custom_headers,
+        skip_tools=skip_tools,
+        skip_stages=skip_stages,
     )
 
     if cfg.status_only:
@@ -3968,11 +4659,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         cleared = ckpt.reset_failed()
         logger.log(f"[CHECKPOINT] {cleared} entradas FAILED/RUNNING limpas.")
 
+    skip_summary = []
+    if cfg.skip_tools:
+        skip_summary.append(f"tools={','.join(sorted(cfg.skip_tools))}")
+    if cfg.skip_stages:
+        skip_summary.append(f"stages={','.join(sorted(cfg.skip_stages))}")
+    skip_line = f"\nSKIP:    {' | '.join(skip_summary)}" if skip_summary else ""
+    hdr_line = f"\nHEADERS: {len(cfg.headers)} configurados" if cfg.headers else ""
     logger.banner(
         f"RECONBOT UNIFIED\n"
         f"TARGET:  {cfg.target}\n"
         f"OUTPUT:  {cfg.output_dir}\n"
-        f"PROFILE: {cfg.profile} | PARALLEL={cfg.parallel} (jobs={cfg.jobs})"
+        f"PROFILE: {cfg.profile} | PARALLEL={cfg.parallel} (jobs={cfg.jobs}){skip_line}{hdr_line}"
     )
 
     if not cfg.skip_install:
@@ -4001,6 +4699,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 started = True
             else:
                 continue
+        if name in cfg.skip_stages:
+            logger.log(f"[SKIP] [{stage_idx}/{total_stages}] {name} pulada via --skip-stages")
+            continue
         logger.log(f"[ETAPA {stage_idx}/{total_stages}] {name}")
         try:
             fn(cfg, ckpt, logger)
